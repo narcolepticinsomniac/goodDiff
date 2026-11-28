@@ -1,0 +1,2094 @@
+import * as monaco from 'monaco-editor';
+import themeList from 'monaco-themes/themes/themelist.json';
+const themeModules = import.meta.glob('../node_modules/monaco-themes/themes/*.json');
+import { parseGitUrl, fetchGitFile, commitGitFile, fetchAuthenticatedUser } from './gitProviders.js';
+
+// 1. Configure Web Workers for Manifest V3 (loads pre-bundled workers in 0ms)
+self.MonacoEnvironment = {
+  getWorker(_, label) {
+    const map = {
+      json: 'json.worker.js',
+      css: 'css.worker.js',
+      scss: 'css.worker.js',
+      less: 'css.worker.js',
+      html: 'html.worker.js',
+      handlebars: 'html.worker.js',
+      razor: 'html.worker.js',
+      typescript: 'ts.worker.js',
+      javascript: 'ts.worker.js'
+    };
+    const file = map[label] || 'editor.worker.js';
+    return new Worker(chrome.runtime.getURL(`assets/workers/${file}`));
+  }
+};
+
+// 2. Populate Language Selector (Defaults to 'plaintext')
+const commonLanguages = [
+  'plaintext', 'javascript', 'typescript', 'html', 'css', 'scss', 'json',
+  'python', 'java', 'c', 'cpp', 'csharp', 'go', 'rust', 'php', 'ruby',
+  'swift', 'kotlin', 'sql', 'yaml', 'xml', 'markdown', 'shell', 'dockerfile', 'graphql'
+];
+
+const langSelect = document.getElementById('langSelect');
+const registeredLangs = new Set(monaco.languages.getLanguages().map((l) => l.id));
+
+commonLanguages.forEach((lang) => {
+  if (registeredLangs.has(lang)) {
+    const opt = document.createElement('option');
+    opt.value = lang;
+    opt.textContent = lang;
+    langSelect.appendChild(opt);
+  }
+});
+
+langSelect.value = 'plaintext';
+
+window.addEventListener('pageshow', () => {
+  setBothLanguages('plaintext');
+});
+
+// 3. Create Blank Models & Two-Way Editable Diff Editor
+const originalModel = monaco.editor.createModel('', 'plaintext');
+const modifiedModel = monaco.editor.createModel('', 'plaintext');
+
+let isWordWrap = true;
+
+const diffEditor = monaco.editor.createDiffEditor(document.getElementById('diff-container'), {
+  theme: 'vs-dark',
+  automaticLayout: true,
+  renderSideBySide: true,
+  originalEditable: true,
+  readOnly: false,
+  renderMarginRevertIcon: false,
+  enableSplitViewResizer: true,
+  renderIndicators: true,
+  ignoreTrimWhitespace: false,
+  scrollBeyondLastLine: true,
+  renderFinalNewline: 'on',
+  diffWordWrap: 'on',
+  fontSize: 16,
+  lineHeight: 24,
+});
+
+diffEditor.setModel({
+  original: originalModel,
+  modified: modifiedModel
+});
+
+const originalEditor = diffEditor.getOriginalEditor();
+const modifiedEditor = diffEditor.getModifiedEditor();
+// ============================================================================
+// Cross-Panel Choreographed History Engine (Undo / Redo)
+// ============================================================================
+class CrossPanelHistory {
+  constructor(origModel, modModel) {
+    this.origModel = origModel;
+    this.modModel = modModel;
+    this.stack = [
+      {
+        orig: '',
+        mod: '',
+        type: 'init',
+        anchor: { origLine: 1, modLine: 1, origEmpty: false }
+      }
+    ];
+    this.index = 0;
+    this.isRestoring = false;
+    this.typingTimer = null;
+    this.actionTimer = null;
+    this.pendingJumpAfterDiff = false;
+  }
+
+  getCurrentAnchor() {
+    const changes = getChanges();
+    if (changes.length > 0 && currentDiffIndex >= 0 && changes[currentDiffIndex]) {
+      const meta = extractChunkMeta(changes[currentDiffIndex]);
+      return {
+        origLine: meta.origTargetLine,
+        modLine: meta.modTargetLine,
+        origEmpty: meta.origIsEmpty
+      };
+    }
+    return {
+      origLine: originalEditor.getPosition()?.lineNumber || 1,
+      modLine: modifiedEditor.getPosition()?.lineNumber || 1,
+      origEmpty: false
+    };
+  }
+
+  commit(type = 'edit', explicitAnchor = null) {
+    if (this.isRestoring) return;
+    clearTimeout(this.typingTimer);
+
+    const orig = this.origModel.getValue();
+    const mod = this.modModel.getValue();
+    const current = this.stack[this.index];
+
+    if (current && current.orig === orig && current.mod === mod) return;
+
+    this.stack = this.stack.slice(0, this.index + 1);
+    this.stack.push({
+      orig,
+      mod,
+      type,
+      anchor: explicitAnchor || this.getCurrentAnchor()
+    });
+    this.index = this.stack.length - 1;
+  }
+
+  scheduleTypingCommit() {
+    if (this.isRestoring) return;
+    clearTimeout(this.typingTimer);
+    this.typingTimer = setTimeout(() => {
+      this.commit('typing');
+    }, 600);
+  }
+
+  applySnapshot(entry, { jumpToFirstDiff = false, onApplied = null } = {}) {
+    clearTimeout(this.actionTimer);
+    this.isRestoring = true;
+    pendingFirstDiffJump = false;
+    this.pendingJumpAfterDiff = jumpToFirstDiff;
+
+    if (this.origModel.getValue() !== entry.orig) {
+      originalEditor.executeEdits('history-restore', [
+        { range: this.origModel.getFullModelRange(), text: entry.orig }
+      ]);
+    }
+    if (this.modModel.getValue() !== entry.mod) {
+      modifiedEditor.executeEdits('history-restore', [
+        { range: this.modModel.getFullModelRange(), text: entry.mod }
+      ]);
+    }
+
+    this.isRestoring = false;
+
+    if (onApplied) {
+      requestAnimationFrame(() => onApplied());
+    }
+  }
+
+  undo() {
+    clearTimeout(this.typingTimer);
+    clearTimeout(this.actionTimer);
+    if (this.index <= 0) return;
+
+    const currentEntry = this.stack[this.index];
+    const targetEntry = this.stack[this.index - 1];
+    this.index--;
+
+    const targetIsEmpty = targetEntry.orig === '' && targetEntry.mod === '';
+    const currentIsEmpty = currentEntry.orig === '' && currentEntry.mod === '';
+
+    // Exception 1: Undoing to empty editor -> immediate + focus left
+    if (targetIsEmpty) {
+      this.applySnapshot(targetEntry, {
+        onApplied: () => {
+          originalEditor.setScrollTop(0);
+          modifiedEditor.setScrollTop(0);
+          originalEditor.focus();
+        }
+      });
+      return;
+    }
+
+    // Exception 2: Undoing from empty editor -> immediate + cycle to first diff
+    if (currentIsEmpty) {
+      this.applySnapshot(targetEntry, { jumpToFirstDiff: true });
+      return;
+    }
+
+    // Exception 3: Swap -> execute immediately, then cycle to previous anchor
+    if (currentEntry.type === 'swap') {
+      this.applySnapshot(targetEntry, {
+        onApplied: () => {
+          if (targetEntry.anchor) {
+            centerScrollToLines(
+              targetEntry.anchor.origLine,
+              targetEntry.anchor.modLine,
+              targetEntry.anchor.origEmpty
+            );
+          }
+        }
+      });
+      return;
+    }
+
+    // Standard Undo: immediately center-scroll to action anchor, wait 500ms, then execute
+    const anchor = currentEntry.anchor || targetEntry.anchor;
+    if (anchor) {
+      centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+    }
+
+    this.actionTimer = setTimeout(() => {
+      this.applySnapshot(targetEntry, {
+        onApplied: () => {
+          if (anchor) {
+            centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+          }
+        }
+      });
+    }, 500);
+  }
+
+  redo() {
+    clearTimeout(this.typingTimer);
+    clearTimeout(this.actionTimer);
+    if (this.index >= this.stack.length - 1) return;
+
+    const currentEntry = this.stack[this.index];
+    const nextEntry = this.stack[this.index + 1];
+    const afterNextEntry = this.stack[this.index + 2] || null;
+    this.index++;
+
+    const currentIsEmpty = currentEntry.orig === '' && currentEntry.mod === '';
+    const currentHasOneSide =
+      (currentEntry.orig === '') !== (currentEntry.mod === '');
+    const nextHasBothSides = nextEntry.orig !== '' && nextEntry.mod !== '';
+
+    // Redoing from empty (or from single-side-populated into full diff) -> immediate + land on first diff
+    if ((currentIsEmpty || currentHasOneSide) && nextHasBothSides) {
+      this.applySnapshot(nextEntry, { jumpToFirstDiff: true });
+      return;
+    }
+
+    // Redoing from empty into single-side-populated -> immediate + scroll top & focus empty side
+    if (currentIsEmpty && !nextHasBothSides) {
+      this.applySnapshot(nextEntry, {
+        onApplied: () => {
+          originalEditor.setScrollTop(0);
+          modifiedEditor.setScrollTop(0);
+          if (nextEntry.orig !== '') modifiedEditor.focus();
+          else originalEditor.focus();
+        }
+      });
+      return;
+    }
+
+    // Standard Redo: apply immediately, pause 500ms, then cycle to next in history (or first remaining diff at end)
+    this.applySnapshot(nextEntry, {
+      onApplied: () => {
+        this.actionTimer = setTimeout(() => {
+          if (afterNextEntry?.anchor) {
+            centerScrollToLines(
+              afterNextEntry.anchor.origLine,
+              afterNextEntry.anchor.modLine,
+              afterNextEntry.anchor.origEmpty
+            );
+          } else if (getChanges().length > 0) {
+            goToIndex(0);
+          }
+        }, 500);
+      }
+    });
+  }
+}
+
+const history = new CrossPanelHistory(originalModel, modifiedModel);
+
+function overrideNativeUndoRedo(editor) {
+  // Override keyboard shortcuts
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyZ, () => history.undo());
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ, () => history.redo());
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, () => history.redo());
+
+  // Override Monaco's built-in 'undo' and 'redo' action IDs (blocks context menu / command palette bypass)
+  editor.addAction({
+    id: 'undo',
+    label: 'Undo (Cross-Panel)',
+    run: () => history.undo()
+  });
+  editor.addAction({
+    id: 'redo',
+    label: 'Redo (Cross-Panel)',
+    run: () => history.redo()
+  });
+}
+
+overrideNativeUndoRedo(originalEditor);
+overrideNativeUndoRedo(modifiedEditor);
+// 4. Initial Focus, Mass Insertion Detection & Auto-Jump to First Diff
+let pendingFirstDiffJump = false;
+
+// Focus left editor on initial page load
+requestAnimationFrame(() => {
+  originalEditor.focus();
+});
+
+function handleBulkInsertion(side, event) {
+  if (history.isRestoring || event.isUndoing || event.isRedoing) return;
+
+  let addedLines = 0;
+  let addedChars = 0;
+  event.changes.forEach((c) => {
+    addedLines += c.text.split(/\r\n|\r|\n/).length;
+    addedChars += c.text.length;
+  });
+
+  const isMassInsert = event.isFlush || addedLines >= 5 || addedChars >= 200;
+  if (!isMassInsert) {
+    history.scheduleTypingCommit();
+    return;
+  }
+
+  const origEmpty = originalModel.getValueLength() === 0;
+  const modEmpty = modifiedModel.getValueLength() === 0;
+
+  // Record snapshot for history
+  history.commit('bulk', { origLine: 1, modLine: 1, origEmpty: false });
+
+  // Case A: First editor populated -> scroll both to top and autofocus the empty editor
+  if (!origEmpty && modEmpty) {
+    setTimeout(() => {
+      originalEditor.setScrollTop(0);
+      modifiedEditor.setScrollTop(0);
+      modifiedEditor.focus();
+    }, 0);
+    return;
+  }
+  if (origEmpty && !modEmpty) {
+    setTimeout(() => {
+      originalEditor.setScrollTop(0);
+      modifiedEditor.setScrollTop(0);
+      originalEditor.focus();
+    }, 0);
+    return;
+  }
+
+  // Case B: Second editor populated -> arm auto-jump to Diff #1 when diff worker finishes
+  if (!origEmpty && !modEmpty) {
+    pendingFirstDiffJump = true;
+  }
+}
+
+originalModel.onDidChangeContent((e) => handleBulkInsertion('original', e));
+modifiedModel.onDidChangeContent((e) => handleBulkInsertion('modified', e));
+
+// Extension-to-Monaco-ID mapping for local files and URLs
+const EXT_TO_LANG = {
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsx: 'javascript',
+  ts: 'typescript',
+  tsx: 'typescript',
+  py: 'python',
+  pyw: 'python',
+  html: 'html',
+  htm: 'html',
+  css: 'css',
+  scss: 'scss',
+  less: 'less',
+  json: 'json',
+  jsonc: 'json',
+  xml: 'xml',
+  svg: 'xml',
+  yml: 'yaml',
+  yaml: 'yaml',
+  md: 'markdown',
+  markdown: 'markdown',
+  sh: 'shell',
+  bash: 'shell',
+  zsh: 'shell',
+  sql: 'sql',
+  rs: 'rust',
+  go: 'go',
+  java: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  swift: 'swift',
+  c: 'c',
+  h: 'c',
+  cpp: 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  cs: 'csharp',
+  php: 'php',
+  rb: 'ruby',
+  dockerfile: 'dockerfile',
+  graphql: 'graphql',
+  gql: 'graphql'
+};
+
+function detectLanguageFromFilename(filename) {
+  if (!filename) return null;
+  const cleanName = filename.split(/[?#]/)[0].split('/').pop().toLowerCase();
+  if (cleanName === 'dockerfile') return 'dockerfile';
+  const ext = cleanName.includes('.') ? cleanName.split('.').pop() : '';
+  return EXT_TO_LANG[ext] || null;
+}
+
+function detectLanguageFromText(text, filename = '') {
+  // 1. Instant match if we have a filename or URL path
+  const byExt = detectLanguageFromFilename(filename);
+  if (byExt && registeredLangs.has(byExt)) return byExt;
+
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // 2. Structured data & markup
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try { JSON.parse(trimmed); return 'json'; } catch (_) {}
+  }
+  if (/^<!DOCTYPE html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) return 'html';
+  if (/^<\?xml/i.test(trimmed) || (/^<[a-zA-Z0-9_-]+[\s>]/.test(trimmed) && new RegExp('</[a-zA-Z0-9_-]+>\$').test(trimmed))) return 'xml';
+
+  // 3. Systems & compiled languages
+  if (/^\s*#include\s*[<"]/m.test(trimmed)) {
+    return /\b(std::|cout|cin|vector|string|namespace|template|class\s+\w+)\b/.test(trimmed) ? 'cpp' : 'c';
+  }
+  if (/^\s*(fn\s+\w+|use\s+std::|let\s+mut\s+|impl\b|pub\s+(fn|struct|enum)\b)/m.test(trimmed)) return 'rust';
+  if (/^\s*package\s+\w+/m.test(trimmed) && /\bfunc\s+(\([^)]+\)\s*)?\w+\s*\(/.test(trimmed)) return 'go';
+  if (/^\s*using\s+System;/m.test(trimmed) || /\bnamespace\s+[\w.]+\s*\{/.test(trimmed)) return 'csharp';
+  if (/^\s*(public|private)\s+(static\s+)?(class|interface|enum)\s+\w+/m.test(trimmed) && /\bSystem\.out\.print/.test(trimmed)) return 'java';
+
+  // 4. Scripting & web languages
+  if (/^#!.*\b(bash|sh|zsh)\b/m.test(trimmed) || /^\s*(export\s+\w+=|if\s+\[\s+|fi\b|echo\s+["'\$])/m.test(trimmed)) return 'shell';
+  if (/^<\?php/i.test(trimmed)) return 'php';
+  if (/^(def |class |import |from .+ import )/m.test(trimmed) && new RegExp(':\\s*\$', 'm').test(trimmed)) return 'python';
+  if (/^(interface |type |enum )/m.test(trimmed) || /:\s*(string|number|boolean|any|void)\b/.test(trimmed)) return 'typescript';
+  if (/^(const |let |var |function |import .+ from |export )/m.test(trimmed)) return 'javascript';
+  if (/^[.#a-zA-Z0-9_-]+\s*\{[\s\(\S\)]*:\s*[^;]+;[\s\(\S\)]*\}/m.test(trimmed)) return 'css';
+  if (/^\s*(SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE TABLE|ALTER TABLE)\b/i.test(trimmed)) return 'sql';
+
+  // 5. Config & Docs
+  if (new RegExp('^---\\s*\$', 'm').test(trimmed) || (/^[a-zA-Z0-9_-]+:\s+[^\s]/m.test(trimmed) && !/[{};]/.test(trimmed))) return 'yaml';
+  if (/^#{1,6}\s+[^\s]/m.test(trimmed) && /(\*\*|__|```|\[.+\]\(.+\))/.test(trimmed)) return 'markdown';
+
+  return null;
+}
+
+const _badgeMeasureCanvas = document.createElement('canvas');
+const _badgeMeasureCtx = _badgeMeasureCanvas.getContext('2d');
+
+function resizeLangBadge() {
+  if (!langSelect) return;
+  const selectedText = langSelect.options[langSelect.selectedIndex]?.text || langSelect.value;
+  const styles = getComputedStyle(langSelect);
+
+  _badgeMeasureCtx.font = `${styles.fontWeight} ${styles.fontSize} ${styles.fontFamily}`;
+  const textWidth = _badgeMeasureCtx.measureText(selectedText).width;
+  const paddingX = parseFloat(styles.paddingLeft) + parseFloat(styles.paddingRight);
+  const borderX = parseFloat(styles.borderLeftWidth) + parseFloat(styles.borderRightWidth);
+
+  langSelect.style.width = `${Math.ceil(textWidth + paddingX + borderX + 20)}px`;
+}
+
+function setBothLanguages(lang) {
+  if (!registeredLangs.has(lang)) return;
+  langSelect.value = lang;
+  resizeLangBadge();
+  monaco.editor.setModelLanguage(originalModel, lang);
+  monaco.editor.setModelLanguage(modifiedModel, lang);
+}
+
+// Call once after populating #langSelect on startup
+resizeLangBadge();
+
+[originalEditor, modifiedEditor].forEach((ed) => {
+  ed.onDidPaste(() => {
+    if (langSelect.value !== 'plaintext') return;
+    const detected = detectLanguageFromText(ed.getModel().getValue());
+    if (detected) setBothLanguages(detected);
+  });
+});
+
+function openGitAuthModal(target) {
+  return new Promise((resolve) => {
+    const info = PROVIDER_DOCS[target.provider] || PROVIDER_DOCS.github;
+    const settingsUrl = info.url || `${target.webOrigin}/user/settings/applications`;
+    const repoKey = getRepoKey(target);
+
+    const dialog = document.createElement('dialog');
+    dialog.className = 'git-dialog';
+    dialog.innerHTML = `
+      <h3>Connect ${info.label} Write Access</h3>
+      <p>${info.hint}</p>
+      <p><a href="${settingsUrl}" target="_blank" rel="noopener noreferrer">Generate a token on ${target.host} ↗</a></p>
+      <div class="git-dialog-field">
+        <input type="password" id="git-token-input" placeholder="Paste access token..." autocomplete="off" />
+      </div>
+      <label class="git-dialog-check">
+        <input type="checkbox" id="git-only-own-check" checked />
+        <span>Ignore repositories owned by other accounts on ${target.host}</span>
+      </label>
+      <div class="git-dialog-actions">
+        <div class="git-dialog-ignore-group">
+          <button type="button" class="git-dialog-btn-muted" id="git-ignore-repo">Ignore repo</button>
+          <button type="button" class="git-dialog-btn-muted" id="git-ignore-host">Ignore ${target.host}</button>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="git-cancel-btn">Cancel</button>
+          <button type="button" class="git-dialog-btn-primary" id="git-save-token-btn">Save Token</button>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(dialog);
+    const cleanup = (result) => { dialog.close(); dialog.remove(); resolve(result); };
+
+    dialog.querySelector('#git-cancel-btn').addEventListener('click', () => cleanup(false));
+    dialog.addEventListener('cancel', () => cleanup(false));
+
+    dialog.querySelector('#git-ignore-repo').addEventListener('click', async () => {
+      if (!gitSettings.ignoredRepos.includes(repoKey)) gitSettings.ignoredRepos.push(repoKey);
+      await persistGitSettings();
+      cleanup(false);
+    });
+
+    dialog.querySelector('#git-ignore-host').addEventListener('click', async () => {
+      if (!gitSettings.ignoredHosts.includes(target.host)) gitSettings.ignoredHosts.push(target.host);
+      await persistGitSettings();
+      cleanup(false);
+    });
+
+    dialog.querySelector('#git-save-token-btn').addEventListener('click', async () => {
+      const tokenVal = dialog.querySelector('#git-token-input').value.trim();
+      if (!tokenVal) return;
+
+      const saveTokenBtn = dialog.querySelector('#git-save-token-btn');
+      saveTokenBtn.disabled = true;
+      saveTokenBtn.textContent = 'Verifying...';
+
+      gitSettings.tokens[target.host] = tokenVal;
+      gitSettings.onlyOwnRepos[target.host] = dialog.querySelector('#git-only-own-check').checked;
+
+      const ownerLogin = await fetchAuthenticatedUser(target.provider, target.webOrigin, tokenVal);
+      if (ownerLogin) gitSettings.tokenOwners[target.host] = ownerLogin;
+
+      await persistGitSettings();
+      cleanup(true);
+    });
+
+    dialog.showModal();
+    dialog.querySelector('#git-token-input').focus();
+  });
+}
+
+async function handleGitSaveClick(side) {
+  const gitMeta = ACTIVE_GIT_META[side];
+  if (!gitMeta) return;
+
+  const { target } = gitMeta;
+  const token = gitSettings.tokens[target.host];
+
+  // Unauthenticated state -> prompt for token, turn icon blue, wait for next click
+  if (!token) {
+    await openGitAuthModal(target);
+    return;
+  }
+
+  // Authenticated state -> prompt for commit message and push
+  const fileName = target.path.split('/').pop();
+  const defaultMsg = `Update ${fileName}`;
+  const commitMsg = prompt(`Commit to ${target.branch} (${target.host}):`, defaultMsg);
+  if (commitMsg === null) return;
+
+  const baseMsg = commitMsg.trim() || defaultMsg;
+  const finalMsg = baseMsg.endsWith('via goodDiff') ? baseMsg : `${baseMsg} via goodDiff`;
+
+  // If file was originally loaded unauthenticated (e.g., raw URL), fetch current SHA first
+  if (!gitMeta.sha && (target.provider === 'github' || target.provider === 'gitea')) {
+    const latest = await fetchGitFile(target, token);
+    gitMeta.sha = latest.sha;
+  }
+
+  const model = side === 'a' ? originalModel : modifiedModel;
+  const newContent = model.getValue();
+  const { newSha } = await commitGitFile(
+    target,
+    token,
+    newContent,
+    finalMsg,
+    gitMeta.sha
+  );
+
+  gitMeta.sha = newSha;
+  gitMeta.lastSavedText = newContent;
+  updateSaveIndicator(side);
+}
+
+// 5. Diff Navigation (First, Skip Prev, Prev, Next, Skip Next, Last)
+let currentDiffIndex = -1;
+const diffCounterEl = document.getElementById('diffCounter');
+
+function getChanges() {
+  return diffEditor.getLineChanges() || [];
+}
+
+function updateCounterUI() {
+  const changes = getChanges();
+  if (changes.length === 0) {
+    currentDiffIndex = -1;
+    diffCounterEl.textContent = '0 / 0';
+  } else {
+    if (currentDiffIndex >= changes.length) currentDiffIndex = changes.length - 1;
+    const displayIdx = currentDiffIndex >= 0 ? currentDiffIndex + 1 : 0;
+    diffCounterEl.textContent = `${displayIdx} / ${changes.length}`;
+  }
+
+  document.querySelectorAll('.diff-marker').forEach((m) => {
+    m.classList.toggle('active', Number(m.dataset.chunkIndex) === currentDiffIndex);
+  });
+}
+
+function goToIndex(index) {
+  const changes = getChanges();
+  if (!changes.length) return;
+
+  currentDiffIndex = ((index % changes.length) + changes.length) % changes.length;
+  const meta = extractChunkMeta(changes[currentDiffIndex]);
+
+  centerScrollToLines(meta.origTargetLine, meta.modTargetLine, meta.origIsEmpty);
+  updateCounterUI();
+}
+
+// 6. Custom Chunk-Positioned 3-Column Gutter Controls (Prev/Next Anchor Lines + 24px Empty-Orig Offset)
+function extractChunkMeta(change) {
+  const origStart = change.originalStartLineNumber || 0;
+  const origEnd = change.originalEndLineNumber || 0;
+  const modStart = change.modifiedStartLineNumber || 0;
+  const modEnd = change.modifiedEndLineNumber || 0;
+
+  const origIsEmpty = origEnd === 0 || origStart > origEnd;
+  const modIsEmpty = modEnd === 0 || modStart > modEnd;
+
+  let emptySide = 'none';
+  if (origIsEmpty && !modIsEmpty) emptySide = 'original';
+  else if (!origIsEmpty && modIsEmpty) emptySide = 'modified';
+
+  const origTargetLine = Math.max(1, origStart > 0 ? origStart : modStart);
+  const modTargetLine = Math.max(1, modStart > 0 ? modStart : origStart);
+
+  return {
+    origStart,
+    origEnd,
+    origLines: origIsEmpty ? 0 : Math.max(0, origEnd - origStart + 1),
+    modStart,
+    modEnd,
+    modLines: modIsEmpty ? 0 : Math.max(0, modEnd - modStart + 1),
+    origIsEmpty,
+    modIsEmpty,
+    emptySide,
+    isBlankInsertion: origIsEmpty || modIsEmpty,
+    origTargetLine,
+    modTargetLine,
+  };
+}
+
+function renderCustomGutterControls() {
+  const gutterEl = document.querySelector('#diff-container .gutter.monaco-editor');
+  if (!gutterEl) return;
+
+  gutterEl.querySelectorAll('.chunk-bar').forEach((el) => el.remove());
+
+  const changes = getChanges();
+  const total = changes.length;
+  if (!total) return;
+
+  const modScrollTop = modifiedEditor.getScrollTop();
+  const gutterHeight = gutterEl.clientHeight;
+
+  changes.forEach((change, idx) => {
+    const curr = extractChunkMeta(change);
+    const top = modifiedEditor.getTopForLineNumber(curr.modTargetLine) - modScrollTop;
+
+    if (top < -24 || top > gutterHeight) return;
+
+    const prevIdx = (idx - 1 + total) % total;
+    const nextIdx = (idx + 1) % total;
+    const prev = extractChunkMeta(changes[prevIdx]);
+    const next = extractChunkMeta(changes[nextIdx]);
+
+    const sharedData = {
+      'data-chunk-index': idx,
+      'data-total-chunks': total,
+      'data-orig-start': curr.origStart,
+      'data-orig-end': curr.origEnd,
+      'data-orig-line-count': curr.origLines,
+      'data-orig-empty': String(curr.origIsEmpty),
+      'data-mod-start': curr.modStart,
+      'data-mod-end': curr.modEnd,
+      'data-mod-line-count': curr.modLines,
+      'data-mod-empty': String(curr.modIsEmpty),
+      'data-empty-side': curr.emptySide,
+      'data-is-blank-insertion': String(curr.isBlankInsertion),
+
+      // Previous chunk anchor lines & metadata
+      'data-prev-index': prevIdx,
+      'data-prev-orig-anchor-line': prev.origTargetLine,
+      'data-prev-mod-anchor-line': prev.modTargetLine,
+      'data-prev-orig-empty': String(prev.origIsEmpty),
+      'data-prev-mod-empty': String(prev.modIsEmpty),
+      'data-prev-is-blank-insertion': String(prev.isBlankInsertion),
+      'data-prev-empty-side': prev.emptySide,
+
+      // Next chunk anchor lines & metadata
+      'data-next-index': nextIdx,
+      'data-next-orig-anchor-line': next.origTargetLine,
+      'data-next-mod-anchor-line': next.modTargetLine,
+      'data-next-orig-empty': String(next.origIsEmpty),
+      'data-next-mod-empty': String(next.modIsEmpty),
+      'data-next-is-blank-insertion': String(next.isBlankInsertion),
+      'data-next-empty-side': next.emptySide,
+    };
+
+    const applyData = (el) => {
+      Object.entries(sharedData).forEach(([k, v]) => el.setAttribute(k, v));
+    };
+
+    const bar = document.createElement('div');
+    bar.className = 'chunk-bar';
+    bar.tabIndex = 0;
+    bar.style.top = `${top}px`;
+    applyData(bar);
+
+    // 1. Right arrow button: Merge Left -> Right (12px x 24px)
+    const btnL2R = document.createElement('button');
+    btnL2R.className = 'cb-l2r';
+    btnL2R.textContent = '❯';
+    btnL2R.title = `Chunk #${idx + 1}: Merge Left → Right`;
+    btnL2R.setAttribute('data-action', 'merge-l2r');
+    applyData(btnL2R);
+
+    // 2. Skip container (12px x 24px) with stacked 12px x 12px triangle buttons
+    const navCol = document.createElement('div');
+    navCol.className = 'cb-nav';
+    applyData(navCol);
+
+    const btnUp = document.createElement('button');
+    btnUp.className = 'cb-up';
+    btnUp.textContent = '▲';
+    btnUp.title = `Prev Diff (#${prevIdx + 1} @ line ${prev.modTargetLine})`;
+    btnUp.setAttribute('data-action', 'nav-prev');
+    applyData(btnUp);
+
+    const btnDn = document.createElement('button');
+    btnDn.className = 'cb-dn';
+    btnDn.textContent = '▼';
+    btnDn.title = `Next Diff (#${nextIdx + 1} @ line ${next.modTargetLine})`;
+    btnDn.setAttribute('data-action', 'nav-next');
+    applyData(btnDn);
+
+    navCol.append(btnUp, btnDn);
+
+    // 3. Left arrow button: Merge Right -> Left (12px x 24px)
+    const btnR2L = document.createElement('button');
+    btnR2L.className = 'cb-r2l';
+    btnR2L.textContent = '❮';
+    btnR2L.title = `Chunk #${idx + 1}: Merge Right → Left`;
+    btnR2L.setAttribute('data-action', 'merge-r2l');
+    applyData(btnR2L);
+
+    bar.append(btnL2R, navCol, btnR2L);
+    gutterEl.appendChild(bar);
+  });
+  // Re-apply focus whenever gutter bars are rebuilt after scroll or async diff update
+  if (keepChunkBarFocused && !document.activeElement?.closest('.monaco-editor .inputarea')) {
+    focusCurrentChunkBar();
+  }
+}
+
+let keepChunkBarFocused = false;
+
+function focusCurrentChunkBar() {
+  if (!keepChunkBarFocused || currentDiffIndex < 0) return;
+  const bar = document.querySelector(`.chunk-bar[data-chunk-index="${currentDiffIndex}"]`);
+  if (bar && document.activeElement !== bar) {
+    bar.focus({ preventScroll: true });
+  }
+}
+
+function centerScrollToLines(origLine, modLine, pullUpExtra = false) {
+  keepChunkBarFocused = true;
+
+  if (modLine) {
+    modifiedEditor.revealLineInCenter(Number(modLine));
+    if (pullUpExtra) {
+      modifiedEditor.setScrollTop(Math.max(0, modifiedEditor.getScrollTop() + 24));
+    }
+  }
+  if (origLine) {
+    originalEditor.revealLineInCenter(Number(origLine));
+    if (pullUpExtra) {
+      originalEditor.setScrollTop(Math.max(0, originalEditor.getScrollTop() + 24));
+    }
+  }
+
+  renderCustomGutterControls();
+  requestAnimationFrame(() => focusCurrentChunkBar());
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+
+  const activeBar = document.activeElement?.closest('.chunk-bar');
+  if (!activeBar) return;
+
+  const selectorMap = {
+    ArrowRight: '.cb-l2r',
+    ArrowLeft: '.cb-r2l',
+    ArrowUp: '.cb-up',
+    ArrowDown: '.cb-dn',
+  };
+
+  const btnSelector = selectorMap[e.key];
+  if (!btnSelector) return;
+
+  e.preventDefault();
+  activeBar.querySelector(btnSelector)?.click();
+});
+
+// Event Delegation for Custom Gutter Controls & Marker Rail
+document.getElementById('diff-container').addEventListener('click', (e) => {
+  const marker = e.target.closest('.diff-marker');
+
+  if (marker) {
+    e.preventDefault();
+    e.stopPropagation();
+    goToIndex(Number(marker.dataset.chunkIndex));
+    return;
+  }
+
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const action = btn.getAttribute('data-action');
+  const chunkIndex = Number(btn.getAttribute('data-chunk-index'));
+  currentDiffIndex = chunkIndex;
+
+  if (action === 'nav-prev') {
+    const origAnchor = Number(btn.getAttribute('data-prev-orig-anchor-line'));
+    const modAnchor = Number(btn.getAttribute('data-prev-mod-anchor-line'));
+    const prevOrigEmpty = btn.getAttribute('data-prev-orig-empty') === 'true';
+    currentDiffIndex = Number(btn.getAttribute('data-prev-index'));
+    centerScrollToLines(origAnchor, modAnchor, prevOrigEmpty);
+    updateCounterUI();
+  } else if (action === 'nav-next') {
+    const origAnchor = Number(btn.getAttribute('data-next-orig-anchor-line'));
+    const modAnchor = Number(btn.getAttribute('data-next-mod-anchor-line'));
+    const nextOrigEmpty = btn.getAttribute('data-next-orig-empty') === 'true';
+    currentDiffIndex = Number(btn.getAttribute('data-next-index'));
+    centerScrollToLines(origAnchor, modAnchor, nextOrigEmpty);
+    updateCounterUI();
+  } else if (action === 'merge-l2r' || action === 'merge-r2l') {
+    const dir = action === 'merge-l2r' ? 'L2R' : 'R2L';
+    const totalBefore = Number(btn.getAttribute('data-total-chunks'));
+    const wasLast = chunkIndex === totalBefore - 1;
+
+    mergeCurrentDiff(dir);
+
+    setTimeout(() => {
+      const changesAfter = getChanges();
+      if (changesAfter.length > 0) {
+        currentDiffIndex = wasLast ? 0 : Math.min(chunkIndex, changesAfter.length - 1);
+        const targetMeta = extractChunkMeta(changesAfter[currentDiffIndex]);
+        centerScrollToLines(
+          targetMeta.origTargetLine,
+          targetMeta.modTargetLine,
+          targetMeta.origIsEmpty
+        );
+        updateCounterUI();
+      }
+    }, 500);
+  }
+});
+
+diffEditor.onDidUpdateDiff(() => {
+  updateCounterUI();
+  renderCustomGutterControls();
+  updateMarkers();
+
+  if (pendingFirstDiffJump || history.pendingJumpAfterDiff) {
+    pendingFirstDiffJump = false;
+    history.pendingJumpAfterDiff = false;
+    if (getChanges().length > 0) {
+      requestAnimationFrame(() => {
+        goToIndex(0);
+      });
+    }
+  }
+});
+
+modifiedEditor.onDidScrollChange(() => renderCustomGutterControls());
+originalEditor.onDidScrollChange(() => renderCustomGutterControls());
+modifiedEditor.onDidLayoutChange(() => {
+  renderCustomGutterControls();
+  updateMarkers();
+});
+originalEditor.onDidLayoutChange(() => updateMarkers());
+
+// 7. Bi-Directional Line-Accurate Merge Helper (Preserves Undo Stack)
+function getLinesBlock(model, startLine, endLine) {
+  if (endLine === 0 || endLine < startLine) return '';
+  const lines = [];
+  for (let i = startLine; i <= endLine; i++) {
+    lines.push(model.getLineContent(i));
+  }
+  return lines.join('\n');
+}
+
+function buildReplaceOperation(targetModel, targetStart, targetEnd, sourceText) {
+  const totalLines = targetModel.getLineCount();
+
+  if (targetEnd === 0 || targetEnd < targetStart) {
+    if (targetStart === 0) {
+      return {
+        range: new monaco.Range(1, 1, 1, 1),
+        text: sourceText + (totalLines > 0 && targetModel.getLineContent(1) !== '' ? '\n' : '')
+      };
+    }
+    const lineLen = targetModel.getLineMaxColumn(targetStart);
+    return {
+      range: new monaco.Range(targetStart, lineLen, targetStart, lineLen),
+      text: `\n${sourceText}`
+    };
+  }
+
+  if (sourceText === '') {
+    if (targetEnd < totalLines) {
+      return { range: new monaco.Range(targetStart, 1, targetEnd + 1, 1), text: '' };
+    } else if (targetStart > 1) {
+      const prevLineLen = targetModel.getLineMaxColumn(targetStart - 1);
+      return {
+        range: new monaco.Range(targetStart - 1, prevLineLen, targetEnd, targetModel.getLineMaxColumn(targetEnd)),
+        text: ''
+      };
+    } else {
+      return {
+        range: new monaco.Range(1, 1, totalLines, targetModel.getLineMaxColumn(totalLines)),
+        text: ''
+      };
+    }
+  }
+
+  return {
+    range: new monaco.Range(targetStart, 1, targetEnd, targetModel.getLineMaxColumn(targetEnd)),
+    text: sourceText
+  };
+}
+
+function mergeCurrentDiff(direction) {
+  const changes = getChanges();
+  if (!changes.length) return;
+  if (currentDiffIndex < 0) currentDiffIndex = 0;
+
+  const c = changes[currentDiffIndex];
+  const preMergeMeta = extractChunkMeta(c);
+  const anchor = {
+    origLine: preMergeMeta.origTargetLine,
+    modLine: preMergeMeta.modTargetLine,
+    origEmpty: preMergeMeta.origIsEmpty
+  };
+
+  if (direction === 'L2R') {
+    const srcText = getLinesBlock(originalModel, c.originalStartLineNumber, c.originalEndLineNumber);
+    const op = buildReplaceOperation(modifiedModel, c.modifiedStartLineNumber, c.modifiedEndLineNumber, srcText);
+    modifiedEditor.executeEdits('merge-l2r', [op]);
+  } else {
+    const srcText = getLinesBlock(modifiedModel, c.modifiedStartLineNumber, c.modifiedEndLineNumber);
+    const op = buildReplaceOperation(originalModel, c.originalStartLineNumber, c.originalEndLineNumber, srcText);
+    originalEditor.executeEdits('merge-r2l', [op]);
+  }
+  history.commit('merge', anchor);
+}
+
+// ============================================================================
+// 8. Toolbar, URL Fetcher & Local File Picker with Unified Recent History
+// ============================================================================
+
+// Swap Left & Right Panels
+const swapBtn = document.getElementById('swapBtn');
+if (swapBtn) {
+  swapBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    const anchor = history.getCurrentAnchor();
+    const leftText = originalModel.getValue();
+    const rightText = modifiedModel.getValue();
+    if (leftText === rightText) return;
+
+    history.isRestoring = true;
+    originalEditor.executeEdits('swap-panels', [
+      { range: originalModel.getFullModelRange(), text: rightText }
+    ]);
+    modifiedEditor.executeEdits('swap-panels', [
+      { range: modifiedModel.getFullModelRange(), text: leftText }
+    ]);
+    history.isRestoring = false;
+    history.commit('swap', anchor);
+    updateSaveIndicator('a');
+    updateSaveIndicator('b');
+  });
+}
+
+// Copy Buttons (.copyBtn with data-side="a" or "b")
+document.querySelectorAll('.copyBtn').forEach((btn) => {
+  btn.addEventListener('click', async (e) => {
+    e.preventDefault();
+    const side = btn.dataset.side;
+    const text = side === 'a' ? originalModel.getValue() : modifiedModel.getValue();
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+  });
+});
+
+// Word Wrap Toggle (#word-wrap)
+const wordWrapBtn = document.getElementById('word-wrap');
+if (wordWrapBtn) {
+  wordWrapBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    isWordWrap = !isWordWrap;
+    const wrapMode = isWordWrap ? 'on' : 'off';
+    diffEditor.updateOptions({ diffWordWrap: wrapMode });
+    originalEditor.updateOptions({ wordWrap: wrapMode });
+    modifiedEditor.updateOptions({ wordWrap: wrapMode });
+    document.body.classList.toggle('unwrapped', !isWordWrap);
+    wordWrapBtn.setAttribute('aria-pressed', String(isWordWrap));
+  });
+}
+
+// Clear All (#clearAll)
+const clearAllBtn = document.getElementById('clearAll');
+if (clearAllBtn) {
+  clearAllBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (!confirm('Clear both editors and wipe undo/redo history?')) return;
+
+    clearTimeout(history.typingTimer);
+    clearTimeout(history.actionTimer);
+    history.isRestoring = true;
+    pendingFirstDiffJump = false;
+    history.pendingJumpAfterDiff = false;
+
+    originalEditor.executeEdits('clear-all', [
+      { range: originalModel.getFullModelRange(), text: '' }
+    ]);
+    modifiedEditor.executeEdits('clear-all', [
+      { range: modifiedModel.getFullModelRange(), text: '' }
+    ]);
+
+    history.stack = [
+      {
+        orig: '',
+        mod: '',
+        type: 'init',
+        anchor: { origLine: 1, modLine: 1, origEmpty: false }
+      }
+    ];
+    history.index = 0;
+    history.isRestoring = false;
+
+    document.querySelectorAll('.url-input').forEach((inp) => {
+      inp.value = '';
+      delete inp.dataset.handleId;
+    });
+    ACTIVE_GIT_META.a = null;
+    ACTIVE_GIT_META.b = null;
+    resetSaveBaseline('a', null);
+    resetSaveBaseline('b', null);
+
+    originalEditor.setScrollTop(0);
+    modifiedEditor.setScrollTop(0);
+    setBothLanguages('plaintext');
+    originalEditor.focus();
+  });
+}
+
+if (langSelect) {
+  langSelect.addEventListener('change', (e) => setBothLanguages(e.target.value));
+}
+
+const URL_HISTORY_KEY = 'recent-urls';
+const HANDLE_DB_NAME = 'file-handles-db';
+const HANDLE_STORE_NAME = 'handles';
+
+function openHandleDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(HANDLE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(HANDLE_STORE_NAME)) {
+        req.result.createObjectStore(HANDLE_STORE_NAME);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveFileHandle(key, handle) {
+  const db = await openHandleDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(HANDLE_STORE_NAME, 'readwrite');
+    tx.objectStore(HANDLE_STORE_NAME).put(handle, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function getFileHandle(key) {
+  const db = await openHandleDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(HANDLE_STORE_NAME, 'readonly');
+    const req = tx.objectStore(HANDLE_STORE_NAME).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function deleteFileHandle(key) {
+  const db = await openHandleDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(HANDLE_STORE_NAME, 'readwrite');
+    tx.objectStore(HANDLE_STORE_NAME).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function clearAllFileHandles() {
+  const db = await openHandleDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(HANDLE_STORE_NAME, 'readwrite');
+    tx.objectStore(HANDLE_STORE_NAME).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function getRecentEntries() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(URL_HISTORY_KEY)) || [];
+    return raw.map((item) => {
+      if (typeof item === 'string') {
+        const isFile = item.startsWith('file://');
+        const cleanName = isFile ? decodeURIComponent(item.split('/').pop().split('#')[0]) : item;
+        return {
+          id: item,
+          type: isFile ? 'file' : 'url',
+          name: cleanName,
+          url: item,
+          displayUrl: item,
+          dirIndex: 1,
+          customLabel: ''
+        };
+      }
+      return item;
+    });
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentEntry(entry) {
+  const all = getRecentEntries();
+  const existing = all.find((item) => item.id === entry.id);
+  const merged = {
+    ...existing,
+    ...entry,
+    customLabel: entry.customLabel !== undefined ? entry.customLabel : existing?.customLabel || '',
+    dirIndex: entry.dirIndex !== undefined ? entry.dirIndex : existing?.dirIndex || 1
+  };
+  const entries = all.filter((item) => item.id !== merged.id);
+  entries.unshift(merged);
+  if (entries.length > 100) {
+    const evicted = entries.slice(100);
+    entries.length = 100;
+    evicted.forEach((old) => {
+      if (old.type === 'file') deleteFileHandle(old.id).catch(() => {});
+    });
+  }
+  localStorage.setItem(URL_HISTORY_KEY, JSON.stringify(entries));
+}
+
+function updateEntryCustomLabel(id, newLabel) {
+  const entries = getRecentEntries();
+  const target = entries.find((item) => item.id === id);
+  if (!target) return;
+  target.customLabel = newLabel.trim();
+  localStorage.setItem(URL_HISTORY_KEY, JSON.stringify(entries));
+}
+
+async function deleteRecentEntry(id) {
+  const entries = getRecentEntries().filter((item) => item.id !== id);
+  localStorage.setItem(URL_HISTORY_KEY, JSON.stringify(entries));
+  await deleteFileHandle(id).catch(() => {});
+}
+
+async function clearAllRecentHistory() {
+  localStorage.removeItem(URL_HISTORY_KEY);
+  await clearAllFileHandles().catch(() => {});
+}
+
+async function resolveFileEntryMeta(newHandle) {
+  const fileEntries = getRecentEntries().filter((e) => e.type === 'file');
+  for (const entry of fileEntries) {
+    try {
+      const existingHandle = await getFileHandle(entry.id);
+      if (existingHandle && (await existingHandle.isSameEntry(newHandle))) {
+        return { id: entry.id, dirIndex: entry.dirIndex || 1, customLabel: entry.customLabel || '' };
+      }
+    } catch {}
+  }
+  const sameNameEntries = fileEntries.filter((e) => e.name === newHandle.name);
+  const usedIndices = new Set(sameNameEntries.map((e) => e.dirIndex || 1));
+  let nextDirIndex = 1;
+  while (usedIndices.has(nextDirIndex)) nextDirIndex++;
+  return {
+    id: `file-handle://${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    dirIndex: nextDirIndex,
+    customLabel: ''
+  };
+}
+
+function formatFileMeta(size, lastModified) {
+  const parts = [];
+  if (typeof size === 'number') {
+    if (size < 1024) parts.push(`${size} B`);
+    else if (size < 1024 * 1024) parts.push(`${(size / 1024).toFixed(1)} KB`);
+    else parts.push(`${(size / (1024 * 1024)).toFixed(1)} MB`);
+  }
+  if (typeof lastModified === 'number') {
+    const d = new Date(lastModified);
+    parts.push(d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
+  }
+  return parts.length ? ` (${parts.join(' • ')})` : '';
+}
+
+function formatEntryTag(entry) {
+  if (entry.customLabel) return ` [${entry.customLabel}]`;
+  if (entry.type === 'file' && entry.dirIndex > 1) return ` #directory-${entry.dirIndex}`;
+  return '';
+}
+
+function loadTextIntoMonaco(model, text, filename = '') {
+  model.setValue(text);
+  if (langSelect && langSelect.value === 'plaintext') {
+    const detected = detectLanguageFromText(text, filename);
+    if (detected) setBothLanguages(detected);
+  }
+}
+
+const SAVED_DISK_TEXT = { a: null, b: null };
+const ACTIVE_GIT_META = { a: null, b: null };
+
+const PROTO = ['https', '//'].join(':');
+
+const PROVIDER_DOCS = {
+  github: {
+    label: 'GitHub',
+    url: [`${PROTO  }github.com`, 'settings', 'personal-access-tokens', 'new'].join('/'),
+    hint: 'Choose Repository access, open "Repository permissions", check "Contents", and set it to "Read and write".'
+  },
+  gitlab: {
+    label: 'GitLab',
+    url: [`${PROTO  }gitlab.com`, '-', 'user_settings', 'personal_access_tokens'].join('/'),
+    hint: 'Create a Personal Access Token with the "write_repository" or "api" scope.'
+  },
+  bitbucket: {
+    label: 'Bitbucket',
+    url: `${[`${PROTO  }bitbucket.org`, 'account', 'settings', 'app-passwords'].join('/')  }/`,
+    hint: 'Enter "username:app_password" with "Repositories: Write" permission (or a Repo Access Token).'
+  },
+  gitea: {
+    label: 'Gitea / Forgejo',
+    url: '',
+    hint: 'Open User Settings → Applications and generate a token with "write:repository" permission.'
+  }
+};
+
+let gitSettings = {
+  tokens: {},         // e.g. { "github.com": "ghp_..." }
+  tokenOwners: {},    // e.g. { "github.com": "alice" }
+  onlyOwnRepos: {},   // e.g. { "github.com": true }
+  ignoredHosts: [],   // e.g. ["bitbucket.org"]
+  ignoredRepos: []    // e.g. ["://github.com"]
+};
+
+async function loadGitSettings() {
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    const res = await chrome.storage.local.get({ gitSettings });
+    gitSettings = { ...gitSettings, ...res.gitSettings };
+  }
+  updateSaveIndicator('a');
+  updateSaveIndicator('b');
+}
+
+async function persistGitSettings() {
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    await chrome.storage.local.set({ gitSettings });
+  }
+  updateSaveIndicator('a');
+  updateSaveIndicator('b');
+}
+
+function getRepoKey(target) {
+  if (!target) return '';
+  const repoSlug = target.projectPath || `${target.owner}/${target.repo}`;
+  return `${target.host}/${repoSlug}`.toLowerCase();
+}
+
+function getRepoOwner(target) {
+  if (!target) return '';
+  if (target.owner) return target.owner.toLowerCase();
+  if (target.projectPath) return target.projectPath.split('/')[0].toLowerCase();
+  return '';
+}
+
+function isGitTargetIgnored(target) {
+  if (!target) return true;
+  if (gitSettings.ignoredHosts.includes(target.host)) return true;
+  if (gitSettings.ignoredRepos.includes(getRepoKey(target))) return true;
+
+  if (gitSettings.onlyOwnRepos[target.host]) {
+    const knownOwner = gitSettings.tokenOwners[target.host];
+    const repoOwner = getRepoOwner(target);
+    if (knownOwner && repoOwner && knownOwner !== repoOwner) return true;
+  }
+  return false;
+}
+
+function updateSaveIndicator(side) {
+  const group = document.querySelector(`.url-fetch-group[data-side="${side}"]`);
+  if (!group) return;
+  const input = group.querySelector('.url-input');
+  const saveBtn = group.querySelector('.url-save-btn');
+  if (!input || !saveBtn) return;
+
+  const model = side === 'a' ? originalModel : modifiedModel;
+  const currentText = model.getValue();
+
+  // Case 1: Local file handle attached
+  if (input.dataset.handleId) {
+    const isDirty = SAVED_DISK_TEXT[side] !== null && currentText !== SAVED_DISK_TEXT[side];
+    saveBtn.classList.remove('needs-auth');
+    saveBtn.title = 'Save changes to local file';
+    saveBtn.classList.toggle('hidden', !isDirty);
+    return;
+  }
+
+  // Case 2: Remote Git target attached
+  const gitMeta = ACTIVE_GIT_META[side];
+  if (gitMeta) {
+    const isDirty = currentText !== gitMeta.lastSavedText;
+    if (!isDirty || isGitTargetIgnored(gitMeta.target)) {
+      saveBtn.classList.add('hidden');
+      return;
+    }
+    const hasToken = Boolean(gitSettings.tokens[gitMeta.target.host]);
+    saveBtn.classList.toggle('needs-auth', !hasToken);
+    saveBtn.title = hasToken
+      ? `Commit changes to ${gitMeta.target.branch} (${gitMeta.target.host})`
+      : `Connect ${PROVIDER_DOCS[gitMeta.target.provider]?.label || 'Git'} token to commit changes`;
+    saveBtn.classList.remove('hidden');
+    return;
+  }
+
+  saveBtn.classList.add('hidden');
+}
+
+function resetSaveBaseline(side, text = null) {
+  SAVED_DISK_TEXT[side] = text;
+  updateSaveIndicator(side);
+}
+
+originalModel.onDidChangeContent(() => updateSaveIndicator('a'));
+modifiedModel.onDidChangeContent(() => updateSaveIndicator('b'));
+loadGitSettings();
+
+async function loadLocalHandle(handle, meta, model, input) {
+  let perm = await handle.queryPermission({ mode: 'read' });
+  if (perm !== 'granted') perm = await handle.requestPermission({ mode: 'read' });
+  if (perm !== 'granted') throw new Error('Read permission was denied for this local file.');
+  const file = await handle.getFile();
+  const text = await file.text();
+  const displayUrl = `file:///${encodeURI(file.name)}`;
+  saveRecentEntry({
+    id: meta.id,
+    type: 'file',
+    name: file.name,
+    displayUrl,
+    size: file.size,
+    lastModified: file.lastModified,
+    dirIndex: meta.dirIndex,
+    customLabel: meta.customLabel
+  });
+  const side = input?.closest('.url-fetch-group')?.dataset.side;
+  if (input) {
+    input.value = displayUrl;
+    input.dataset.handleId = meta.id;
+  }
+  loadTextIntoMonaco(model, text, file.name);
+  if (side) resetSaveBaseline(side, text);
+}
+
+async function saveLocalSide(side) {
+  const group = document.querySelector(`.url-fetch-group[data-side="${side}"]`);
+  const input = group?.querySelector('.url-input');
+  const handleId = input?.dataset.handleId;
+  if (!handleId) return;
+
+  const handle = await getFileHandle(handleId);
+  if (!handle) throw new Error('Local file handle not found. Please re-open the file.');
+
+  let perm = await handle.queryPermission({ mode: 'readwrite' });
+  if (perm !== 'granted') perm = await handle.requestPermission({ mode: 'readwrite' });
+  if (perm !== 'granted') return; // User declined permission prompt
+
+  const model = side === 'a' ? originalModel : modifiedModel;
+  const content = model.getValue();
+  const writable = await handle.createWritable();
+  await writable.write(content);
+  await writable.close();
+
+  const updatedFile = await handle.getFile();
+  const existingEntry = getRecentEntries().find((e) => e.id === handleId);
+  if (existingEntry) {
+    saveRecentEntry({
+      ...existingEntry,
+      size: updatedFile.size,
+      lastModified: updatedFile.lastModified
+    });
+  }
+
+  resetSaveBaseline(side, content);
+}
+
+document.querySelectorAll('.url-fetch-group').forEach((group) => {
+  const side = group.dataset.side;
+  const getTargetModel = () => (side === 'a' ? originalModel : modifiedModel);
+  const input = group.querySelector('.url-input');
+  const loadBtn = group.querySelector('.url-load-btn');
+  const clearBtn = group.querySelector('.url-clear-btn');
+  const recentBtn = group.querySelector('.url-recent-btn');
+  const dropdown = group.querySelector('.url-recent-dropdown');
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'url-save-btn hidden';
+  saveBtn.title = 'Save changes';
+  saveBtn.setAttribute('aria-label', 'Save changes');
+  saveBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.75 1h10.586c.464 0 .909.184 1.237.513l.914.914c.329.328.513.773.513 1.237v10.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25V2.75C1 1.784 1.784 1 2.75 1ZM2.5 2.75v11.5c0 .138.112.25.25.25H4v-4.25C4 9.56 4.56 9 5.25 9h5.5c.69 0 1.25.56 1.25 1.25v4.25h1.25a.25.25 0 0 0 .25-.25V3.664a.25.25 0 0 0-.073-.177l-.914-.914a.25.25 0 0 0-.177-.073H11v3.25c0 .69-.56 1.25-1.25 1.25h-3.5C5.56 7 5 6.44 5 5.75V2.5H2.75a.25.25 0 0 0-.25.25Zm4 0v3h3v-3h-3Zm-1 7.75v4h5v-4h-5Z"/></svg>';
+  clearBtn.parentNode.insertBefore(saveBtn, clearBtn);
+
+  saveBtn.addEventListener('click', async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    saveBtn.disabled = true;
+    try {
+      if (input.dataset.handleId) {
+        await saveLocalSide(side);
+      } else if (ACTIVE_GIT_META[side]) {
+        await handleGitSaveClick(side);
+      }
+    } catch (err) {
+      alert(`Save failed: ${err.message}`);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  async function fetchUrl(explicitHandleId = null) {
+    const url = input.value.trim();
+    if (!url) return;
+    const handleId = explicitHandleId || (url.startsWith('file://') ? input.dataset.handleId : null);
+
+    if (handleId || url.startsWith('file://')) {
+      ACTIVE_GIT_META[side] = null;
+      input.disabled = true;
+      loadBtn.disabled = true;
+      try {
+        const lookupId = handleId || url;
+        const handle = await getFileHandle(lookupId);
+        if (!handle) throw new Error('Local file handle not found. Please re-open it using the folder button.');
+        const existingEntry = getRecentEntries().find((e) => e.id === lookupId);
+        await loadLocalHandle(handle, { id: lookupId, dirIndex: existingEntry?.dirIndex || 1, customLabel: existingEntry?.customLabel || '' }, getTargetModel(), input);
+      } catch (err) {
+        alert(`Failed to load file: ${err.message}`);
+      } finally {
+        input.disabled = false;
+        loadBtn.disabled = false;
+      }
+      return;
+    }
+
+    let parsedUrl;
+    try { parsedUrl = new URL(url); } catch { alert('Please enter a valid URL.'); return; }
+    delete input.dataset.handleId;
+    resetSaveBaseline(side, null);
+    ACTIVE_GIT_META[side] = null;
+
+    input.disabled = true;
+    loadBtn.disabled = true;
+    try {
+      const gitTarget = parseGitUrl(url);
+      if (gitTarget) {
+        gitTarget.host = parsedUrl.host.toLowerCase();
+        gitTarget.webOrigin = parsedUrl.origin;
+        if (gitTarget.host.endsWith('githubusercontent.com')) {
+          gitTarget.host = 'github.com';
+          gitTarget.webOrigin = 'https://github.com';
+        }
+        const token = gitSettings.tokens[gitTarget.host] || '';
+        const { content, sha } = await fetchGitFile(gitTarget, token);
+        ACTIVE_GIT_META[side] = { target: gitTarget, sha, lastSavedText: content };
+        saveRecentEntry({ id: url, type: 'url', url });
+        loadTextIntoMonaco(getTargetModel(), content, gitTarget.path);
+        updateSaveIndicator(side);
+      } else {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        saveRecentEntry({ id: url, type: 'url', url });
+        loadTextIntoMonaco(getTargetModel(), text, url);
+      }
+    } catch (err) {
+      alert(`Failed to load URL: ${err.message}`);
+    } finally {
+      input.disabled = false;
+      loadBtn.disabled = false;
+    }
+  }
+
+  function renderRecentDropdown() {
+    dropdown.innerHTML = '';
+    const entries = getRecentEntries();
+    const listContainer = document.createElement('div');
+    listContainer.className = 'url-recent-list';
+    if (!entries.length) {
+      listContainer.innerHTML = '<div class="url-recent-item" style="opacity:0.5;cursor:default;">No recent items</div>';
+      dropdown.appendChild(listContainer);
+      return;
+    }
+
+    entries.forEach((entry) => {
+      const item = document.createElement('div');
+      item.className = 'url-recent-item';
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'url-recent-label';
+      const tag = formatEntryTag(entry);
+      const isFile = entry.type === 'file';
+      const meta = isFile ? formatFileMeta(entry.size, entry.lastModified) : '';
+      labelSpan.textContent = isFile ? `📄 ${entry.name}${tag}${meta}` : `${entry.url}${tag}`;
+      item.title = `${isFile ? entry.displayUrl : entry.url}${tag}${meta}`;
+      item.addEventListener('click', () => {
+        input.value = isFile ? entry.displayUrl : entry.url;
+        if (isFile) input.dataset.handleId = entry.id;
+        else delete input.dataset.handleId;
+        dropdown.classList.add('hidden');
+        fetchUrl(isFile ? entry.id : null);
+      });
+
+      const actions = document.createElement('div');
+      actions.className = 'url-recent-actions';
+      const editBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-edit-btn', textContent: '✎', title: 'Edit label' });
+      editBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const next = prompt(`Custom label for "${entry.name || entry.url}" (leave blank to clear):`, entry.customLabel || '');
+        if (next !== null) { updateEntryCustomLabel(entry.id, next); renderRecentDropdown(); }
+      });
+      const delBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-delete-btn', textContent: '✕', title: 'Remove' });
+      delBtn.addEventListener('click', async (e) => { e.stopPropagation(); await deleteRecentEntry(entry.id); renderRecentDropdown(); });
+      actions.append(editBtn, delBtn);
+      item.append(labelSpan, actions);
+      listContainer.appendChild(item);
+    });
+
+    const footer = document.createElement('div');
+    footer.className = 'url-recent-footer';
+    const clearAllBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-clear-all-btn', textContent: 'Clear History' });
+    clearAllBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (confirm('Clear all recent URLs and local file history?')) {
+        await clearAllRecentHistory();
+        document.querySelectorAll('.url-input').forEach((inp) => delete inp.dataset.handleId);
+        ACTIVE_GIT_META.a = null;
+        ACTIVE_GIT_META.b = null;
+        resetSaveBaseline('a', null);
+        resetSaveBaseline('b', null);
+        renderRecentDropdown();
+      }
+    });
+    footer.appendChild(clearAllBtn);
+    dropdown.append(listContainer, footer);
+  }
+
+  loadBtn.addEventListener('click', () => fetchUrl());
+  input.addEventListener('input', () => { delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; resetSaveBaseline(side, null); });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dropdown.classList.add('hidden'); fetchUrl(); } });
+  clearBtn.addEventListener('click', () => { input.value = ''; delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; resetSaveBaseline(side, null); input.focus(); });
+
+  recentBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const opening = dropdown.classList.contains('hidden');
+    document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+    if (opening) { renderRecentDropdown(); dropdown.classList.remove('hidden'); }
+  });
+});
+
+langSelect.addEventListener('click', () => {
+  langSelect.classList.toggle('select-open');
+  if (!document.querySelector('.select-open')) langSelect.blur();
+});
+
+const menuBtn = document.querySelector('.dropdown-button');
+
+menuBtn.addEventListener('click', () => {
+  menuBtn.closest('#dropdown').classList.toggle('menu-open');
+  if (!document.querySelector('.menu-open')) menuBtn.blur();
+});
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#langSelect') && langSelect.classList.contains('select-open')) langSelect.classList.remove('select-open');
+  const menuOpen = document.querySelector('.menu-open');
+  if (menuOpen && !e.target.closest('#dropdown')) menuOpen.classList.remove('menu-open');
+  if (!document.querySelector('.url-recent-dropdown:not(.hidden)')) return;
+  if (!e.target.closest('.url-recent-dropdown')) document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+});
+
+document.querySelectorAll('.file-open-btn').forEach((btn) => {
+  const side = btn.dataset.side;
+  const getTargetModel = () => (side === 'a' ? originalModel : modifiedModel);
+  const input = document.querySelector(`.url-fetch-group[data-side="${side}"] .url-input`);
+
+  btn.addEventListener('click', async () => {
+    try {
+      const [fileHandle] = await window.showOpenFilePicker({ multiple: false });
+      if (!fileHandle) return;
+      const meta = await resolveFileEntryMeta(fileHandle);
+      await saveFileHandle(meta.id, fileHandle);
+      await loadLocalHandle(fileHandle, meta, getTargetModel(), input);
+    } catch (err) {
+      if (err.name !== 'AbortError') alert(`Failed to open file: ${err.message}`);
+    }
+  });
+});
+
+// ============================================================================
+// 9. Toolbar Icon & Favicon Color Customizer (Inline Dropdown Item)
+// ============================================================================
+(function initInlineIconColorPicker() {
+  const dropdownMenu =
+    document.querySelector('#dropdown .dropdown-items') ||
+    document.getElementById('right-actions');
+
+  if (!dropdownMenu) return;
+
+  const ICON_SVG_PATH =
+    'M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z';
+
+  const item = document.createElement('label');
+  item.className = 'icon-color-menu-item';
+
+  item.innerHTML = `
+    <svg id="menu-icon-preview" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="${ICON_SVG_PATH}"></path>
+    </svg>
+    <span>Customize color</span>
+    <input type="color" id="inline-icon-color" class="icon-color-picker-native" value="#abb2bf" title="Customize icon color">
+    <button type="button" id="inline-icon-reset" class="icon-color-reset-btn hidden" title="Reset to system default">Auto</button>
+  `;
+
+  dropdownMenu.appendChild(item);
+
+  const previewSvg = item.querySelector('#menu-icon-preview');
+  const colorInput = item.querySelector('#inline-icon-color');
+  const resetBtn = item.querySelector('#inline-icon-reset');
+  const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
+  const getSystemDefaultColor = () => (darkMedia.matches ? '#e2e8f0' : '#424242');
+
+  let currentMode = 'auto';
+  let saveTimeout = null;
+
+  function updateIconAndFavicon(iconColor, defaultIconColor) {
+    const resolved = iconColor === 'auto' ? defaultIconColor : iconColor;
+    previewSvg.style.color = resolved;
+
+    let favicon = document.getElementById('dynamic-favicon');
+    if (!favicon) {
+      favicon = document.createElement('link');
+      favicon.id = 'dynamic-favicon';
+      favicon.rel = 'icon';
+      favicon.type = 'image/svg+xml';
+      document.head.appendChild(favicon);
+    }
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="${resolved}"><path d="M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z"/></svg>`;
+    favicon.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  }
+
+  function syncStorage(mode, customHex) {
+    const defaultIconColor = getSystemDefaultColor();
+    const storedColor = mode === 'auto' ? 'auto' : customHex;
+    currentMode = mode;
+    resetBtn.classList.toggle('hidden', mode === 'auto');
+    updateIconAndFavicon(storedColor, defaultIconColor);
+
+    clearTimeout(saveTimeout);
+    saveTimeout = setTimeout(() => {
+      if (typeof chrome !== 'undefined' && chrome.storage?.sync) {
+        chrome.storage.sync.set({ iconColor: storedColor, defaultIconColor });
+      }
+    }, 150);
+  }
+
+  // Click on label opens the native color palette directly
+  item.addEventListener('click', (e) => {
+    if (e.target === resetBtn) return;
+    if (e.target !== colorInput) {
+      e.preventDefault();
+      colorInput.showPicker ? colorInput.showPicker() : colorInput.click();
+    }
+  });
+
+  colorInput.addEventListener('input', () => {
+    syncStorage('custom', colorInput.value);
+  });
+
+  resetBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const sysDefault = getSystemDefaultColor();
+    colorInput.value = sysDefault;
+    syncStorage('auto', sysDefault);
+  });
+
+  (async () => {
+    const defaultIconColor = getSystemDefaultColor();
+    let stored = { iconColor: 'auto', defaultIconColor };
+    if (typeof chrome !== 'undefined' && chrome.storage?.sync) {
+      stored = await chrome.storage.sync.get({ iconColor: 'auto', defaultIconColor });
+    }
+
+    const isAuto = stored.iconColor === 'auto';
+    currentMode = isAuto ? 'auto' : 'custom';
+    colorInput.value = isAuto ? defaultIconColor : stored.iconColor;
+    resetBtn.classList.toggle('hidden', isAuto);
+    updateIconAndFavicon(stored.iconColor, defaultIconColor);
+
+    darkMedia.addEventListener('change', () => {
+      const nextDefault = getSystemDefaultColor();
+      if (currentMode === 'auto') {
+        colorInput.value = nextDefault;
+        syncStorage('auto', nextDefault);
+      } else if (typeof chrome !== 'undefined' && chrome.storage?.sync) {
+        chrome.storage.sync.set({ defaultIconColor: nextDefault });
+      }
+    });
+  })();
+})();
+
+// ============================================================================
+// 10. Editor Themes Accordion Submenu (Built-in + monaco-themes)
+// ============================================================================
+
+(function initEditorThemesSubmenu() {
+  const dropdownMenu =
+    document.querySelector('#dropdown .dropdown-items') ||
+    document.getElementById('right-actions');
+
+  if (!dropdownMenu) return;
+
+  const STORAGE_KEY = 'monaco-diff-theme';
+  const VARS_CACHE_KEY = 'monaco-diff-theme-vars';
+
+  // Synchronously restore cached theme CSS vars on first paint (0ms delay)
+
+  try {
+    const cached = JSON.parse(localStorage.getItem(VARS_CACHE_KEY) || 'null');
+    if (cached) {
+      if (cached.scheme) document.documentElement.dataset.colorScheme = cached.scheme;
+      if (cached.bg) {
+        document.documentElement.style.setProperty('--vscode-editor-background', cached.bg);
+      }
+    }
+  } catch {}
+
+  const BUILTIN_THEMES = [
+    { id: 'vs-dark', name: 'VS Dark (Default)', isLight: false, builtin: true },
+    { id: 'vs', name: 'VS Light', isLight: true, builtin: true },
+    { id: 'hc-black', name: 'High Contrast Dark', isLight: false, builtin: true },
+    { id: 'hc-light', name: 'High Contrast Light', isLight: true, builtin: true }
+  ];
+
+  const BUILTIN_BG = {
+    'vs-dark': '#1e1e1e',
+    'vs': '#ffffff',
+    'hc-black': '#000000',
+    'hc-light': '#ffffff'
+  };
+
+  const loadedThemes = new Map([
+    ['vs-dark', { isLight: false, bg: '#1e1e1e' }],
+    ['vs', { isLight: true, bg: '#ffffff' }],
+    ['hc-black', { isLight: false, bg: '#000000' }],
+    ['hc-light', { isLight: true, bg: '#ffffff' }]
+  ]);
+
+  const registeredExternal = Object.entries(themeList)
+    .map(([slug, displayName]) => ({
+      id: slug,
+      name: displayName,
+      isLight: false,
+      builtin: false
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const allThemes = [...BUILTIN_THEMES, ...registeredExternal];
+
+  const toggleBtn = document.createElement('div');
+  toggleBtn.className = 'theme-submenu-toggle';
+  toggleBtn.setAttribute('role', 'button');
+  toggleBtn.setAttribute('tabindex', '0');
+  toggleBtn.setAttribute('aria-expanded', 'false');
+
+  toggleBtn.innerHTML = `
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 1a7 7 0 0 0 0 14c.93 0 1.5-.64 1.5-1.4 0-.36-.13-.69-.35-.94-.21-.24-.34-.56-.34-.91 0-.77.63-1.4 1.4-1.4h1.64A3.15 3.15 0 0 0 15 7.2C15 3.78 11.87 1 8 1ZM4.25 8.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm1.5-3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm4.5 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm1.5 3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/>
+    </svg>
+    <span>Editor themes</span>
+    <span class="theme-submenu-chevron">▼</span>
+  `;
+
+  const submenuList = document.createElement('div');
+  submenuList.className = 'theme-submenu-list hidden';
+
+  let activeThemeId = localStorage.getItem(STORAGE_KEY) || 'vs-dark';
+  if (!allThemes.some((t) => t.id === activeThemeId)) activeThemeId = 'vs-dark';
+
+  function isBgTinted(hex) {
+    let clean = (hex || '').replace('#', '').trim();
+    if (clean.length === 3) {
+      clean = clean.split('').map((c) => c + c).join('');
+    }
+    if (clean.length < 6) return false;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return Math.max(r, g, b) - Math.min(r, g, b) > 4;
+  }
+
+  async function applyEditorTheme(themeId) {
+    const themeObj = allThemes.find((t) => t.id === themeId);
+    if (!themeObj) return;
+
+    if (!loadedThemes.has(themeId)) {
+      const matchEntry = Object.entries(themeModules).find(([path]) =>
+        path.endsWith(`/${themeObj.name}.json`)
+      );
+      if (matchEntry) {
+        const mod = await matchEntry[1]();
+        const themeData = mod.default || mod;
+        monaco.editor.defineTheme(themeId, themeData);
+        const isLightTheme = themeData.base === 'vs';
+        const bg = themeData.colors?.['editor.background'] || (isLightTheme ? '#ffffff' : '#1e1e1e');
+        loadedThemes.set(themeId, { isLight: isLightTheme, bg });
+      }
+    }
+
+    const info = loadedThemes.get(themeId) || {
+      isLight: themeObj.isLight,
+      bg: BUILTIN_BG[themeId] || (themeObj.isLight ? '#ffffff' : '#1e1e1e')
+    };
+
+    const scheme = info.isLight ? 'light' : 'dark';
+    const tinted = isBgTinted(info.bg);
+    themeObj.isLight = info.isLight;
+    activeThemeId = themeId;
+
+    localStorage.setItem(STORAGE_KEY, themeId);
+    localStorage.setItem('monaco-diff-scheme', scheme);
+    localStorage.setItem(VARS_CACHE_KEY, JSON.stringify({ scheme, bg: info.bg, tinted }));
+
+    monaco.editor.setTheme(themeId);
+    document.documentElement.dataset.colorScheme = scheme;
+    document.documentElement.dataset.themeTinted = tinted ? 'true' : 'false';
+    document.documentElement.style.setProperty('--vscode-editor-background', info.bg);
+
+    submenuList.querySelectorAll('.theme-submenu-option').forEach((opt) => {
+      const isSelected = opt.dataset.themeId === themeId;
+      opt.classList.toggle('active', isSelected);
+      opt.querySelector('.theme-check').textContent = isSelected ? '✓' : '';
+    });
+  }
+
+  allThemes.forEach((t) => {
+    const opt = document.createElement('div');
+    opt.className = `theme-submenu-option ${t.id === activeThemeId ? 'active' : ''}`;
+    opt.dataset.themeId = t.id;
+    opt.innerHTML = `
+      <span>${t.name}</span>
+      <span class="theme-check">${t.id === activeThemeId ? '✓' : ''}</span>
+    `;
+    opt.addEventListener('click', (e) => {
+      e.stopPropagation();
+      applyEditorTheme(t.id);
+    });
+    submenuList.appendChild(opt);
+  });
+
+  toggleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpening = submenuList.classList.contains('hidden');
+    submenuList.classList.toggle('hidden', !isOpening);
+    toggleBtn.setAttribute('aria-expanded', String(isOpening));
+
+    if (isOpening) {
+      submenuList.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+    }
+  });
+
+  dropdownMenu.append(toggleBtn, submenuList);
+  applyEditorTheme(activeThemeId);
+})();
+
+const diffContainer = document.getElementById('diff-container');
+const markerTrack = document.createElement('div');
+markerTrack.className = 'marker-track';
+diffContainer.appendChild(markerTrack);
+
+function updateMarkers() {
+  markerTrack.innerHTML = '';
+
+  if (originalModel.getValueLength() === 0 || modifiedModel.getValueLength() === 0) return;
+
+  // Position 12px track immediately to the left of the left editor's vertical scrollbar
+  const layout = originalEditor.getLayoutInfo();
+  const scrollbarWidth = layout.verticalScrollbarWidth || 14;
+  markerTrack.style.left = `${Math.max(0, layout.width - scrollbarWidth - 12)}px`;
+
+  const changes = getChanges();
+  if (!changes.length) return;
+
+  const lineHeight = 24;
+  const trackHeight = markerTrack.clientHeight || 1;
+  const minMarkerPct = (5 / trackHeight) * 100;
+
+  // Measure actual content height (excludes scrollBeyondLastLine empty space)
+  const lastLineLeft = originalModel.getLineCount();
+  const totalHeightLeft =
+    Math.max(1, originalEditor.getTopForLineNumber(lastLineLeft) + lineHeight);
+
+  changes.forEach((change, idx) => {
+    const meta = extractChunkMeta(change);
+
+    const isBottomInsertLeft = meta.origIsEmpty && meta.origStart >= lastLineLeft;
+    const rawTop = isBottomInsertLeft
+      ? originalEditor.getTopForLineNumber(lastLineLeft) + lineHeight
+      : originalEditor.getTopForLineNumber(meta.origTargetLine);
+
+    const rawHeight = meta.origIsEmpty
+      ? 5
+      : Math.max(meta.origLines * lineHeight, 5);
+
+    const heightPct = (rawHeight / totalHeightLeft) * 100;
+    const effectiveHeightPct = Math.max(heightPct, minMarkerPct);
+    let topPct = (rawTop / totalHeightLeft) * 100;
+    if (topPct + effectiveHeightPct > 100) {
+      topPct = Math.max(0, 100 - effectiveHeightPct);
+    }
+
+    const kindClass = meta.origIsEmpty
+      ? 'is-addition'
+      : meta.modIsEmpty
+        ? 'is-deletion'
+        : '';
+
+    const marker = document.createElement('div');
+    marker.className = `diff-marker ${kindClass} ${idx === currentDiffIndex ? 'active' : ''}`.trim();
+    marker.style.top = `${topPct}%`;
+    marker.style.height = `max(${heightPct}%, 5px)`;
+    marker.title = `Diff #${idx + 1} (line ${meta.origTargetLine})`;
+    marker.dataset.chunkIndex = idx;
+    markerTrack.appendChild(marker);
+  });
+}
+(function initGitSettingsMenuItem() {
+  const dropdownMenu = document.querySelector('#dropdown .dropdown-items');
+  if (!dropdownMenu) return;
+
+  const menuBtn = document.createElement('div');
+  menuBtn.className = 'theme-submenu-toggle';
+  menuBtn.setAttribute('role', 'button');
+  menuBtn.setAttribute('tabindex', '0');
+
+  menuBtn.innerHTML = `
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/>
+    </svg>
+    <span>Git tokens &amp; rules</span>
+  `;
+
+  menuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.querySelector('#dropdown')?.classList.remove('menu-open');
+
+    const dialog = document.createElement('dialog');
+    dialog.className = 'git-dialog';
+
+    const render = () => {
+      const tokenHosts = Object.keys(gitSettings.tokens);
+      const renderChips = (items, type) =>
+        (items.length
+          ? items.map((v) => `<span class="git-rule-chip">${v} <button type="button" data-type="${type}" data-val="${v}">×</button></span>`).join('')
+          : '<span style="color:var(--text-muted);font-size:11px;">None</span>');
+
+      dialog.innerHTML = `
+        <h3>Git Tokens &amp; Ignore Rules</h3>
+        <div class="git-rules-section">
+          <strong>Saved Tokens:</strong>
+          <div>${renderChips(tokenHosts, 'token')}</div>
+        </div>
+        <div class="git-rules-section">
+          <strong>Ignored Providers:</strong>
+          <div>${renderChips(gitSettings.ignoredHosts, 'host')}</div>
+        </div>
+        <div class="git-rules-section">
+          <strong>Ignored Repositories:</strong>
+          <div>${renderChips(gitSettings.ignoredRepos, 'repo')}</div>
+        </div>
+        <div class="git-dialog-actions" style="justify-content:flex-end;">
+          <button type="button" class="git-dialog-btn-primary" id="git-rules-close">Done</button>
+        </div>
+      `;
+
+      dialog.querySelectorAll('.git-rule-chip button').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const { type, val } = btn.dataset;
+          if (type === 'token') {
+            delete gitSettings.tokens[val];
+            delete gitSettings.tokenOwners[val];
+            delete gitSettings.onlyOwnRepos[val];
+          } else if (type === 'host') {
+            gitSettings.ignoredHosts = gitSettings.ignoredHosts.filter((h) => h !== val);
+          } else if (type === 'repo') {
+            gitSettings.ignoredRepos = gitSettings.ignoredRepos.filter((r) => r !== val);
+          }
+          await persistGitSettings();
+          render();
+        });
+      });
+
+      dialog.querySelector('#git-rules-close').addEventListener('click', () => {
+        dialog.close();
+        dialog.remove();
+      });
+    };
+
+    render();
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  });
+
+  dropdownMenu.appendChild(menuBtn);
+})();
