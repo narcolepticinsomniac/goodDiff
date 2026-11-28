@@ -1,55 +1,71 @@
 # goodDiff
 
-A fast, two-way editable side-by-side diff editor built as a Chrome Extension (Manifest V3) powered by Monaco Editor. Compare text, local files, and remote Git repositories—merge changes bi-directionally, save directly back to disk, or commit edits straight to GitHub, GitLab, Bitbucket, and Gitea/Forgejo.
+A fast, two-way editable side-by-side diff editor Chrome Extension powered by Monaco Editor.
 
 ## Features
 
-- **Side-by-Side Editable Diffing:** Built on Monaco Editor `0.58.0` with full syntax highlighting across 25+ languages, automatic language detection, word wrap toggle, and one-click panel swapping.
-- **Bi-Directional Chunk Merging & Navigation:**
-  - Gutter chunk controls (`❯` merge left-to-right, `❮` merge right-to-left, `▲` / `▼` jump between diffs).
-  - Keyboard navigation (`ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight` when a chunk bar is focused).
-  - Interactive diff minimap rail along the scrollbar.
-- **Choreographed Cross-Panel Undo/Redo:** Unified undo/redo stack (`Ctrl/Cmd + Z`, `Ctrl/Cmd + Shift + Z`, `Ctrl/Cmd + Y`) across both panels that scrolls to the target diff before restoring edits.
-- **Local File Editing & Saving:**
-  - Open local files via the File System Access API (`showOpenFilePicker`) with persistent recent-file history and custom labels.
-  - When unsaved edits are detected on a local file, a floppy-disk save icon appears in the URL toolbar to write changes back to disk.
-- **Direct Git Repository Integration:**
-  - Paste standard blob or raw URLs from **GitHub**, **GitLab**, **Bitbucket**, or **Gitea / Forgejo** (including `/refs/heads/` links).
-  - Editing a loaded Git file reveals an amber save icon; clicking it walks through connecting a Personal Access Token (with optional per-repo, per-provider, or other-account ignore rules) and turns the icon blue for committing with a custom commit message.
-  - Manage saved tokens and ignore rules anytime under **Git tokens & rules** in the top-right menu.
-- **Themes & Toolbar Customization:**
-  - Includes VS Dark, VS Light, High Contrast themes, and the full `monaco-themes` library with adaptive UI surface coloring.
-  - Customize the extension toolbar icon and favicon color with automatic light/dark mode fallback.
+* **Two-Way Editable Diff:** Edit either panel directly, swap sides, toggle word wrap, and auto-detect syntax highlighting across 25+ languages.
+* **Bi-Directional Chunk Merging & Navigation:** Merge individual diff chunks left-to-right (`❯`) or right-to-left (`❮`), jump between diffs via the gutter controls, overview marker rail, or keyboard arrow keys, and undo/redo across both panels.
+* **Local File Editing & Save:** Open local files via the File System Access API, track recent files, and save edits directly back to disk.
+* **Direct Git Commits:** Load files from **GitHub**, **GitLab**, **Bitbucket**, or **Gitea / Forgejo** URLs (including raw/blob links), connect a Personal Access Token on demand, and commit edits directly back to the branch.
+* **Customizable Themes & Toolbar Icon:** Choose from built-in and `monaco-themes` color schemes and customize the extension toolbar icon and favicon color.
 
-## Build & Install (Unpacked Chrome Extension)
+---
+
+## Install (Pre-Built Release — No Node.js Required)
+
+1. Download **`goodDiff.zip`** from the latest release on the **Releases** page.
+2. Extract the zip archive into a permanent folder on your computer.
+3. Open `chrome://extensions` in Chrome, Edge, or Brave.
+4. Enable **Developer mode** in the top-right corner.
+5. Click **Load unpacked** and select the extracted folder (containing `manifest.json`).
+
+---
+
+## Build from Source
 
 1. **Clone the repository and install dependencies** (run from the project root where `package.json` is located):
    ```bash
+   git clone <your-repo-url>
+   cd goodDiff
    npm install
    npm run build
    ```
-   *Note: The first build bundles Monaco Editor and its Web Workers into `node_modules/.vite/monaco-fast` and outputs the extension to `dist/`. Subsequent builds reuse the worker cache.*
+   *(The first build automatically bundles Monaco and its web workers into a local cache inside `node_modules/.vite/monaco-fast`, making subsequent builds near-instant.)*
 
-2. **Load into Chrome (or Edge / Brave):**
-   - Open `chrome://extensions` in your browser.
-   - Enable **Developer mode** in the top-right corner.
-   - Click **Load unpacked** and select the generated **`dist/`** folder.
+2. **Load into Chrome / Edge / Brave:**
+   * Open `chrome://extensions`
+   * Enable **Developer mode** in the top-right corner
+   * Click **Load unpacked** and select the generated **`dist/`** folder
 
-3. **Launch:** Click the **goodDiff** extension icon in your browser toolbar to open the diff editor in a new tab.
+---
 
-## Project Structure
+## Repository Structure
 
 ```text
 goodDiff/
+├── .gitignore
+├── README.md
 ├── package.json
 ├── package-lock.json
 ├── vite.config.js
 └── src/
-    ├── background.js      # Service worker for tab launch & dynamic toolbar icon rendering
-    ├── editor.css         # Adaptive dark/light theme styles & UI components
-    ├── editor.html        # Main extension page
-    ├── editor.js          # Diff editor, history engine, local file & Git workflows
-    ├── gitProviders.js    # URL parsers & REST API adapters (GitHub, GitLab, Bitbucket, Gitea)
-    ├── manifest.json      # Chrome Extension Manifest V3 configuration
-    └── theme-preload.js   # Synchronous first-paint theme restoration
+    ├── background.js
+    ├── editor.css
+    ├── editor.html
+    ├── editor.js
+    ├── gitProviders.js
+    ├── manifest.json
+    └── theme-preload.js
 ```
+
+---
+
+## Git Provider Token Permissions
+
+When you edit a file loaded from a Git host, an amber save icon appears in that panel's URL bar. Click it to enter a Personal Access Token (or manage tokens and ignore rules anytime via **Menu → Git tokens & rules**):
+
+* **GitHub:** Fine-grained Personal Access Token with **Repository permissions → Contents → Read and write**
+* **GitLab:** Personal Access Token with **`write_repository`** or **`api`** scope
+* **Bitbucket:** App Password entered as `username:app_password` with **Repositories: Write** permission
+* **Gitea / Forgejo:** Access Token with **`write:repository`** scope
