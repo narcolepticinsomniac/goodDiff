@@ -1024,6 +1024,23 @@ if (swapBtn) {
   });
 }
 
+// Undo & Redo (#undo, #redo)
+const undoBtn = document.getElementById('undo');
+if (undoBtn) {
+  undoBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    history.undo();
+  });
+}
+
+const redoBtn = document.getElementById('redo');
+if (redoBtn) {
+  redoBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    history.redo();
+  });
+}
+
 // Copy Buttons (.copyBtn with data-side="a" or "b")
 document.querySelectorAll('.copyBtn').forEach((btn) => {
   btn.addEventListener('click', async (e) => {
