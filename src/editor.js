@@ -800,6 +800,11 @@ function renderCustomGutterControls() {
 
 let keepChunkBarFocused = false;
 
+[originalEditor, modifiedEditor].forEach((ed) => {
+  ed.onDidFocusEditorWidget(() => { keepChunkBarFocused = false; });
+  ed.onDidFocusEditorText(() => { keepChunkBarFocused = false; });
+});
+
 function focusCurrentChunkBar() {
   if (!keepChunkBarFocused || currentDiffIndex < 0) return;
   const bar = document.querySelector(`.chunk-bar[data-chunk-index="${currentDiffIndex}"]`);
