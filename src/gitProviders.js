@@ -26,8 +26,8 @@ export function parseGitUrl(rawUrl, configuredHosts = {}) {
   const p3 = parts.at(3);
   const p4 = parts.at(4);
 
-  // 1. GitHub (Web blob/raw or raw host, with optional /refs/heads/ or /refs/tags/)
-  if (host === 'github.com' && parts.length >= 5 && (p2 === 'blob' || p2 === 'raw')) {
+  // 1. GitHub (Web blob/raw/edit/blame or raw host, with optional /refs/heads/ or /refs/tags/)
+  if (host === 'github.com' && parts.length >= 5 && ['blob', 'raw', 'edit', 'blame'].includes(p2)) {
     const hasRefs = p3 === 'refs' && (p4 === 'heads' || p4 === 'tags') && parts.length >= 7;
     const branchIdx = hasRefs ? 5 : 3;
     return {
@@ -52,9 +52,9 @@ export function parseGitUrl(rawUrl, configuredHosts = {}) {
     };
   }
 
-  // 2. GitLab (gitlab.com or self-hosted /-/blob/ or /-/raw/)
+  // 2. GitLab (gitlab.com or self-hosted /-/blob/, /-/raw/, /-/edit/, /-/blame/)
   const dashIdx = parts.indexOf('-');
-  if (dashIdx >= 2 && (parts.at(dashIdx + 1) === 'blob' || parts.at(dashIdx + 1) === 'raw') && parts.length >= dashIdx + 4) {
+  if (dashIdx >= 2 && ['blob', 'raw', 'edit', 'blame'].includes(parts.at(dashIdx + 1)) && parts.length >= dashIdx + 4) {
     return {
       provider: 'gitlab',
       origin: u.origin,
@@ -64,8 +64,8 @@ export function parseGitUrl(rawUrl, configuredHosts = {}) {
     };
   }
 
-  // 3. Bitbucket Cloud
-  if (host === 'bitbucket.org' && parts.length >= 5 && (p2 === 'src' || p2 === 'raw')) {
+  // 3. Bitbucket Cloud (/src/, /raw/, /edit/)
+  if (host === 'bitbucket.org' && parts.length >= 5 && ['src', 'raw', 'edit'].includes(p2)) {
     return {
       provider: 'bitbucket',
       origin: BB_API,
@@ -76,9 +76,9 @@ export function parseGitUrl(rawUrl, configuredHosts = {}) {
     };
   }
 
-  // 4. Gitea / Forgejo
-  const isGitea = host === 'codeberg.org' || configuredHosts.gitea?.includes(host) || p2 === 'src';
-  if (isGitea && parts.length >= 6 && (p2 === 'src' || p2 === 'raw') && p3 === 'branch') {
+  // 4. Gitea / Forgejo (/src/branch/, /raw/branch/, /_edit/branch/, /blame/branch/)
+  const isGitea = host === 'codeberg.org' || configuredHosts.gitea?.includes(host) || ['src', '_edit'].includes(p2);
+  if (isGitea && parts.length >= 6 && ['src', 'raw', '_edit', 'edit', 'blame'].includes(p2) && p3 === 'branch') {
     return {
       provider: 'gitea',
       origin: u.origin,
@@ -92,17 +92,48 @@ export function parseGitUrl(rawUrl, configuredHosts = {}) {
   return null;
 }
 
+const GH_RAW = ['https://raw', 'githubusercontent', 'com'].join('.');
+
 export async function fetchGitFile(target, token) {
   const headers = {};
 
-  if (target.provider === 'github' || target.provider === 'gitea') {
-    if (token) headers.Authorization = target.provider === 'github' ? `Bearer ${token}` : `token ${token}`;
-    const base = target.provider === 'github' ? target.origin : `${target.origin}/api/v1`;
-    const apiUrl = `${base}/repos/${target.owner}/${target.repo}/contents/${encodeURI(target.path)}?ref=${encodeURIComponent(target.branch)}`;
+  if (target.provider === 'github') {
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+      const repoUrl = `${target.origin}/repos/${target.owner}/${target.repo}`;
+      const fileUrl = `${repoUrl}/contents/${encodeURI(target.path)}?ref=${encodeURIComponent(target.branch)}`;
+
+      const [fileRes, repoRes] = await Promise.all([
+        fetch(fileUrl, { headers }),
+        fetch(repoUrl, { headers }).catch(() => null),
+      ]);
+
+      if (fileRes.ok) {
+        const data = await fileRes.json();
+        const repoData = repoRes?.ok ? await repoRes.json().catch(() => null) : null;
+        const canWrite = repoData?.permissions ? Boolean(repoData.permissions.push) : true;
+        return { content: base64ToUtf8(data.content), sha: data.sha, canWrite };
+      }
+
+      // Fine-grained token not scoped to this owner/org -> fall back to public raw read
+      if (fileRes.status !== 401 && fileRes.status !== 403 && fileRes.status !== 404) {
+        throw new Error(`GITHUB HTTP ${fileRes.status}`);
+      }
+    }
+
+    const rawUrl = `${GH_RAW}/${target.owner}/${target.repo}/${encodeURIComponent(target.branch)}/${encodeURI(target.path)}`;
+    const rawRes = await fetch(rawUrl);
+    if (!rawRes.ok) throw new Error(`GITHUB HTTP ${rawRes.status}`);
+    return { content: await rawRes.text(), sha: null, canWrite: false };
+  }
+
+  if (target.provider === 'gitea') {
+    if (token) headers.Authorization = `token ${token}`;
+    const apiUrl = `${target.origin}/api/v1/repos/${target.owner}/${target.repo}/contents/${encodeURI(target.path)}?ref=${encodeURIComponent(target.branch)}`;
     const res = await fetch(apiUrl, { headers });
-    if (!res.ok) throw new Error(`${target.provider.toUpperCase()} HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`GITEA HTTP ${res.status}`);
     const data = await res.json();
-    return { content: base64ToUtf8(data.content), sha: data.sha };
+    return { content: base64ToUtf8(data.content), sha: data.sha, canWrite: Boolean(token) };
   }
 
   if (target.provider === 'gitlab') {
@@ -113,7 +144,7 @@ export async function fetchGitFile(target, token) {
     const res = await fetch(apiUrl, { headers });
     if (!res.ok) throw new Error(`GitLab HTTP ${res.status}`);
     const data = await res.json();
-    return { content: base64ToUtf8(data.content), sha: data.blob_id || null };
+    return { content: base64ToUtf8(data.content), sha: data.blob_id || null, canWrite: Boolean(token) };
   }
 
   if (target.provider === 'bitbucket') {
@@ -123,7 +154,7 @@ export async function fetchGitFile(target, token) {
     const apiUrl = `${target.origin}/repositories/${target.owner}/${target.repo}/src/${encodeURIComponent(target.branch)}/${encodeURI(target.path)}`;
     const res = await fetch(apiUrl, { headers });
     if (!res.ok) throw new Error(`Bitbucket HTTP ${res.status}`);
-    return { content: await res.text(), sha: null };
+    return { content: await res.text(), sha: null, canWrite: Boolean(token) };
   }
 
   throw new Error('Unsupported Git provider');

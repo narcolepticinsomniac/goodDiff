@@ -573,9 +573,17 @@ async function handleGitSaveClick(side) {
   const { target } = gitMeta;
   const token = gitSettings.tokens[target.host];
 
-  // Unauthenticated state -> prompt for token, turn icon blue, wait for next click
-  if (!token) {
-    await openGitAuthModal(target);
+  // No token OR active token lacks write access to this repo/org -> open token modal
+  if (!token || gitMeta.canWrite === false) {
+    const saved = await openGitAuthModal(target);
+    if (saved && gitSettings.tokens[target.host]) {
+      const check = await fetchGitFile(target, gitSettings.tokens[target.host]).catch(() => null);
+      if (check) {
+        gitMeta.sha = check.sha;
+        gitMeta.canWrite = check.canWrite;
+        updateSaveIndicator(side);
+      }
+    }
     return;
   }
 
@@ -1402,11 +1410,11 @@ function updateSaveIndicator(side) {
       saveBtn.classList.add('hidden');
       return;
     }
-    const hasToken = Boolean(gitSettings.tokens[gitMeta.target.host]);
-    saveBtn.classList.toggle('needs-auth', !hasToken);
-    saveBtn.title = hasToken
+    const hasWriteAccess = Boolean(gitSettings.tokens[gitMeta.target.host]) && gitMeta.canWrite !== false;
+    saveBtn.classList.toggle('needs-auth', !hasWriteAccess);
+    saveBtn.title = hasWriteAccess
       ? `Commit changes to ${gitMeta.target.branch} (${gitMeta.target.host})`
-      : `Connect ${PROVIDER_DOCS[gitMeta.target.provider]?.label || 'Git'} token to commit changes`;
+      : `Connect ${PROVIDER_DOCS[gitMeta.target.provider]?.label || 'Git'} token with write access for ${gitMeta.target.owner || gitMeta.target.host}`;
     saveBtn.classList.remove('hidden');
     return;
   }
@@ -1557,8 +1565,8 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
           gitTarget.webOrigin = 'https://github.com';
         }
         const token = gitSettings.tokens[gitTarget.host] || '';
-        const { content, sha } = await fetchGitFile(gitTarget, token);
-        ACTIVE_GIT_META[side] = { target: gitTarget, sha, lastSavedText: content };
+        const { content, sha, canWrite } = await fetchGitFile(gitTarget, token);
+        ACTIVE_GIT_META[side] = { target: gitTarget, sha, lastSavedText: content, canWrite };
         saveRecentEntry({ id: url, type: 'url', url });
         loadTextIntoMonaco(getTargetModel(), content, gitTarget.path);
         updateSaveIndicator(side);
