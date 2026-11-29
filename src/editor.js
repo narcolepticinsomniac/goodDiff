@@ -51,7 +51,8 @@ window.addEventListener('pageshow', () => {
 const originalModel = monaco.editor.createModel('', 'plaintext');
 const modifiedModel = monaco.editor.createModel('', 'plaintext');
 
-let isWordWrap = true;
+const WRAP_STORAGE_KEY = 'monaco-diff-word-wrap';
+let isWordWrap = localStorage.getItem(WRAP_STORAGE_KEY) !== 'false';
 
 const diffEditor = monaco.editor.createDiffEditor(document.getElementById('diff-container'), {
   theme: 'vs-dark',
@@ -65,7 +66,7 @@ const diffEditor = monaco.editor.createDiffEditor(document.getElementById('diff-
   ignoreTrimWhitespace: false,
   scrollBeyondLastLine: true,
   renderFinalNewline: 'on',
-  diffWordWrap: 'on',
+  diffWordWrap: isWordWrap ? 'on' : 'off',
   fontSize: 16,
   lineHeight: 24,
 });
@@ -80,6 +81,85 @@ const modifiedEditor = diffEditor.getModifiedEditor();
 // ============================================================================
 // Cross-Panel Choreographed History Engine (Undo / Redo)
 // ============================================================================
+function applyMinimalModelUpdate(editor, model, nextText) {
+  const currentText = model.getValue();
+  if (currentText === nextText) return;
+
+  const oldLines = currentText.split('\n');
+  const newLines = nextText.split('\n');
+
+  // Find first differing line from top
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+
+  // Find first differing line from bottom (without overlapping prefix)
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const startLine = prefix + 1;
+  const endLine = oldLines.length - suffix;
+  const replacementLines = newLines.slice(prefix, newLines.length - suffix);
+
+  // Pure insertion (no lines removed, only added)
+  if (endLine < startLine) {
+    const insertText = replacementLines.join('\n');
+    if (startLine === 1) {
+      editor.executeEdits('history-restore', [
+        { range: new monaco.Range(1, 1, 1, 1), text: `${insertText}\n` }
+      ]);
+    } else {
+      const prevLine = startLine - 1;
+      const prevMaxCol = model.getLineMaxColumn(prevLine);
+      editor.executeEdits('history-restore', [
+        {
+          range: new monaco.Range(prevLine, prevMaxCol, prevLine, prevMaxCol),
+          text: `\n${insertText}`
+        }
+      ]);
+    }
+    return;
+  }
+
+  // Pure deletion (lines removed, none added)
+  if (replacementLines.length === 0) {
+    const totalLines = model.getLineCount();
+    if (endLine < totalLines) {
+      editor.executeEdits('history-restore', [
+        { range: new monaco.Range(startLine, 1, endLine + 1, 1), text: '' }
+      ]);
+    } else if (startLine > 1) {
+      const prevMaxCol = model.getLineMaxColumn(startLine - 1);
+      editor.executeEdits('history-restore', [
+        {
+          range: new monaco.Range(startLine - 1, prevMaxCol, endLine, model.getLineMaxColumn(endLine)),
+          text: ''
+        }
+      ]);
+    } else {
+      editor.executeEdits('history-restore', [
+        { range: model.getFullModelRange(), text: '' }
+      ]);
+    }
+    return;
+  }
+
+  // Standard in-place line replacement
+  editor.executeEdits('history-restore', [
+    {
+      range: new monaco.Range(startLine, 1, endLine, model.getLineMaxColumn(endLine)),
+      text: replacementLines.join('\n')
+    }
+  ]);
+}
+
 class CrossPanelHistory {
   constructor(origModel, modModel) {
     this.origModel = origModel;
@@ -150,18 +230,12 @@ class CrossPanelHistory {
     pendingFirstDiffJump = false;
     this.pendingJumpAfterDiff = jumpToFirstDiff;
 
-    if (this.origModel.getValue() !== entry.orig) {
-      originalEditor.executeEdits('history-restore', [
-        { range: this.origModel.getFullModelRange(), text: entry.orig }
-      ]);
-    }
-    if (this.modModel.getValue() !== entry.mod) {
-      modifiedEditor.executeEdits('history-restore', [
-        { range: this.modModel.getFullModelRange(), text: entry.mod }
-      ]);
-    }
+    applyMinimalModelUpdate(originalEditor, this.origModel, entry.orig);
+    applyMinimalModelUpdate(modifiedEditor, this.modModel, entry.mod);
 
     this.isRestoring = false;
+    updateSaveIndicator('a');
+    updateSaveIndicator('b');
 
     if (onApplied) {
       requestAnimationFrame(() => onApplied());
@@ -173,114 +247,186 @@ class CrossPanelHistory {
     clearTimeout(this.actionTimer);
     if (this.index <= 0) return;
 
-    const currentEntry = this.stack[this.index];
-    const targetEntry = this.stack[this.index - 1];
-    this.index--;
-
-    const targetIsEmpty = targetEntry.orig === '' && targetEntry.mod === '';
-    const currentIsEmpty = currentEntry.orig === '' && currentEntry.mod === '';
-
-    // Exception 1: Undoing to empty editor -> immediate + focus left
-    if (targetIsEmpty) {
-      this.applySnapshot(targetEntry, {
-        onApplied: () => {
-          originalEditor.setScrollTop(0);
-          modifiedEditor.setScrollTop(0);
-          originalEditor.focus();
-        }
-      });
-      return;
+    // Tally and skip any sequential swaps immediately preceding current index
+    let swapCount = 0;
+    while (this.index > 0 && this.stack[this.index].type === 'swap') {
+      swapCount++;
+      this.index--;
     }
 
-    // Exception 2: Undoing from empty editor -> immediate + cycle to first diff
-    if (currentIsEmpty) {
-      this.applySnapshot(targetEntry, { jumpToFirstDiff: true });
-      return;
-    }
+    const postSwapEntry = this.stack[this.index];
 
-    // Exception 3: Swap -> execute immediately, then cycle to previous anchor
-    if (currentEntry.type === 'swap') {
-      this.applySnapshot(targetEntry, {
-        onApplied: () => {
-          if (targetEntry.anchor) {
-            centerScrollToLines(
-              targetEntry.anchor.origLine,
-              targetEntry.anchor.modLine,
-              targetEntry.anchor.origEmpty
-            );
+    const performStandardUndo = () => {
+      // No non-swap target left in history -> cycle to first existing diff
+      if (this.index <= 0) {
+        if (getChanges().length > 0) goToIndex(0);
+        return;
+      }
+
+      const currentEntry = this.stack[this.index];
+      const targetEntry = this.stack[this.index - 1];
+      this.index--;
+
+      const targetIsEmpty = targetEntry.orig === '' && targetEntry.mod === '';
+      const currentIsEmpty = currentEntry.orig === '' && currentEntry.mod === '';
+
+      // Exception 1: Undoing to empty editor -> immediate + focus left
+      if (targetIsEmpty) {
+        this.applySnapshot(targetEntry, {
+          onApplied: () => {
+            originalEditor.setScrollTop(0);
+            modifiedEditor.setScrollTop(0);
+            originalEditor.focus();
           }
-        }
-      });
-      return;
-    }
+        });
+        return;
+      }
 
-    // Standard Undo: immediately center-scroll to action anchor, wait 500ms, then execute
-    const anchor = currentEntry.anchor || targetEntry.anchor;
-    if (anchor) {
-      centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
-    }
+      // Exception 2: Undoing from empty editor -> immediate + cycle to first diff
+      if (currentIsEmpty) {
+        this.applySnapshot(targetEntry, { jumpToFirstDiff: true });
+        return;
+      }
 
-    this.actionTimer = setTimeout(() => {
-      this.applySnapshot(targetEntry, {
-        onApplied: () => {
-          if (anchor) {
-            centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+      // Standard Undo: immediately center-scroll to action anchor, wait 500ms, then execute
+      const anchor = currentEntry.anchor || targetEntry.anchor;
+      if (anchor) {
+        centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+      }
+
+      this.actionTimer = setTimeout(() => {
+        this.applySnapshot(targetEntry, {
+          onApplied: () => {
+            if (anchor) {
+              centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+            } else if (getChanges().length > 0) {
+              goToIndex(0);
+            }
           }
-        }
+        });
+      }, 500);
+    };
+
+    if (swapCount > 0) {
+      // Apply the state from before the sequential swap(s) immediately, then continue to next undo target
+      this.applySnapshot(postSwapEntry, {
+        onApplied: () => performStandardUndo()
       });
-    }, 500);
+    } else {
+      performStandardUndo();
+    }
   }
 
   redo() {
     clearTimeout(this.typingTimer);
     clearTimeout(this.actionTimer);
-    if (this.index >= this.stack.length - 1) return;
 
-    const currentEntry = this.stack[this.index];
-    const nextEntry = this.stack[this.index + 1];
-    const afterNextEntry = this.stack[this.index + 2] || null;
-    this.index++;
-
-    const currentIsEmpty = currentEntry.orig === '' && currentEntry.mod === '';
-    const currentHasOneSide =
-      (currentEntry.orig === '') !== (currentEntry.mod === '');
-    const nextHasBothSides = nextEntry.orig !== '' && nextEntry.mod !== '';
-
-    // Redoing from empty (or from single-side-populated into full diff) -> immediate + land on first diff
-    if ((currentIsEmpty || currentHasOneSide) && nextHasBothSides) {
-      this.applySnapshot(nextEntry, { jumpToFirstDiff: true });
-      return;
-    }
-
-    // Redoing from empty into single-side-populated -> immediate + scroll top & focus empty side
-    if (currentIsEmpty && !nextHasBothSides) {
-      this.applySnapshot(nextEntry, {
-        onApplied: () => {
-          originalEditor.setScrollTop(0);
-          modifiedEditor.setScrollTop(0);
-          if (nextEntry.orig !== '') modifiedEditor.focus();
-          else originalEditor.focus();
-        }
-      });
-      return;
-    }
-
-    // Standard Redo: apply immediately, pause 500ms, then cycle to next in history (or first remaining diff at end)
-    this.applySnapshot(nextEntry, {
-      onApplied: () => {
-        this.actionTimer = setTimeout(() => {
-          if (afterNextEntry?.anchor) {
-            centerScrollToLines(
-              afterNextEntry.anchor.origLine,
-              afterNextEntry.anchor.modLine,
-              afterNextEntry.anchor.origEmpty
-            );
-          } else if (getChanges().length > 0) {
-            goToIndex(0);
-          }
-        }, 500);
+    // At the end of history: cycle to the first existing diff & refocus its chunk-bar
+    if (this.index >= this.stack.length - 1) {
+      if (getChanges().length > 0) {
+        goToIndex(0);
+        keepChunkBarFocused = true;
+        focusCurrentChunkBar();
       }
-    });
+      return;
+    }
+
+    // Tally and skip any sequential swaps immediately following current index
+    let swapCount = 0;
+    while (
+      this.index < this.stack.length - 1 &&
+      this.stack[this.index + 1].type === 'swap'
+    ) {
+      swapCount++;
+      this.index++;
+    }
+
+    const postSwapEntry = this.stack[this.index];
+
+    const performStandardRedo = () => {
+      // Only swaps remained ahead in history -> cycle to first existing diff & refocus chunk-bar
+      if (this.index >= this.stack.length - 1) {
+        if (getChanges().length > 0) {
+          goToIndex(0);
+          keepChunkBarFocused = true;
+          focusCurrentChunkBar();
+        }
+        return;
+      }
+
+      const currentEntry = this.stack[this.index];
+      const nextEntry = this.stack[this.index + 1];
+
+      // Peek past any trailing swaps after nextEntry to find the true subsequent anchor
+      let peekIdx = this.index + 2;
+      while (peekIdx < this.stack.length && this.stack[peekIdx].type === 'swap') {
+        peekIdx++;
+      }
+      const afterNextEntry = this.stack[peekIdx] || null;
+      this.index++;
+
+      const currentIsEmpty = currentEntry.orig === '' && currentEntry.mod === '';
+      const currentHasOneSide =
+        (currentEntry.orig === '') !== (currentEntry.mod === '');
+      const nextHasBothSides = nextEntry.orig !== '' && nextEntry.mod !== '';
+
+      // Redoing from empty (or single-side-populated into full diff) -> immediate + land on first diff
+      if ((currentIsEmpty || currentHasOneSide) && nextHasBothSides) {
+        this.applySnapshot(nextEntry, { jumpToFirstDiff: true });
+        return;
+      }
+
+      // Redoing from empty into single-side-populated -> immediate + scroll top & focus empty side
+      if (currentIsEmpty && !nextHasBothSides) {
+        this.applySnapshot(nextEntry, {
+          onApplied: () => {
+            originalEditor.setScrollTop(0);
+            modifiedEditor.setScrollTop(0);
+            if (nextEntry.orig !== '') modifiedEditor.focus();
+            else originalEditor.focus();
+          }
+        });
+        return;
+      }
+
+      // Standard Redo: navigate to target anchor, execute, pause 500ms, then cycle to next diff (or first diff)
+      if (nextEntry.anchor) {
+        centerScrollToLines(
+          nextEntry.anchor.origLine,
+          nextEntry.anchor.modLine,
+          nextEntry.anchor.origEmpty
+        );
+      }
+
+      this.actionTimer = setTimeout(() => {
+        this.applySnapshot(nextEntry, {
+          onApplied: () => {
+            this.actionTimer = setTimeout(() => {
+              if (afterNextEntry?.anchor) {
+                centerScrollToLines(
+                  afterNextEntry.anchor.origLine,
+                  afterNextEntry.anchor.modLine,
+                  afterNextEntry.anchor.origEmpty
+                );
+              } else if (getChanges().length > 0) {
+                goToIndex(0);
+                keepChunkBarFocused = true;
+                focusCurrentChunkBar();
+              }
+            }, 500);
+          }
+        });
+      }, 500);
+    };
+
+    if (swapCount > 0) {
+      // Apply the final sequential swap state immediately, then proceed to the target redo
+      this.applySnapshot(postSwapEntry, {
+        onApplied: () => performStandardRedo()
+      });
+    } else {
+      performStandardRedo();
+    }
   }
 }
 
@@ -499,6 +645,8 @@ function openGitAuthModal(target) {
     const info = PROVIDER_DOCS[target.provider] || PROVIDER_DOCS.github;
     const settingsUrl = info.url || `${target.webOrigin}/user/settings/applications`;
     const repoKey = getRepoKey(target);
+    const owner = getRepoOwner(target);
+    const scopeLabel = owner ? `${target.host}/${owner}` : target.host;
 
     const dialog = document.createElement('dialog');
     dialog.className = 'git-dialog';
@@ -507,11 +655,11 @@ function openGitAuthModal(target) {
       <p>${info.hint}</p>
       <p><a href="${settingsUrl}" target="_blank" rel="noopener noreferrer">Generate a token on ${target.host} ↗</a></p>
       <div class="git-dialog-field">
-        <input type="password" id="git-token-input" placeholder="Paste access token..." autocomplete="off" />
+        <input type="password" id="git-token-input" placeholder="Paste access token for ${scopeLabel}..." autocomplete="off" />
       </div>
       <label class="git-dialog-check">
         <input type="checkbox" id="git-only-own-check" checked />
-        <span>Ignore repositories owned by other accounts on ${target.host}</span>
+        <span>Restrict this token to repositories under ${scopeLabel}</span>
       </label>
       <div class="git-dialog-actions">
         <div class="git-dialog-ignore-group">
@@ -551,11 +699,12 @@ function openGitAuthModal(target) {
       saveTokenBtn.disabled = true;
       saveTokenBtn.textContent = 'Verifying...';
 
-      gitSettings.tokens[target.host] = tokenVal;
-      gitSettings.onlyOwnRepos[target.host] = dialog.querySelector('#git-only-own-check').checked;
-
       const ownerLogin = await fetchAuthenticatedUser(target.provider, target.webOrigin, tokenVal);
-      if (ownerLogin) gitSettings.tokenOwners[target.host] = ownerLogin;
+      const tokenKey = getTokenKey(target) || (ownerLogin ? `${target.host}/${ownerLogin.toLowerCase()}` : target.host);
+
+      gitSettings.tokens[tokenKey] = tokenVal;
+      gitSettings.onlyOwnRepos[tokenKey] = dialog.querySelector('#git-only-own-check').checked;
+      gitSettings.tokenOwners[tokenKey] = owner || (ownerLogin ? ownerLogin.toLowerCase() : '');
 
       await persistGitSettings();
       cleanup(true);
@@ -571,13 +720,14 @@ async function handleGitSaveClick(side) {
   if (!gitMeta) return;
 
   const { target } = gitMeta;
-  const token = gitSettings.tokens[target.host];
+  let { token } = resolveTokenForTarget(target);
 
   // No token OR active token lacks write access to this repo/org -> open token modal
   if (!token || gitMeta.canWrite === false) {
     const saved = await openGitAuthModal(target);
-    if (saved && gitSettings.tokens[target.host]) {
-      const check = await fetchGitFile(target, gitSettings.tokens[target.host]).catch(() => null);
+    token = resolveTokenForTarget(target).token;
+    if (saved && token) {
+      const check = await fetchGitFile(target, token).catch(() => null);
       if (check) {
         gitMeta.sha = check.sha;
         gitMeta.canWrite = check.canWrite;
@@ -685,24 +835,36 @@ function extractChunkMeta(change) {
   };
 }
 
+let isSwapping = false;
+
 function renderCustomGutterControls() {
+  if (isSwapping) return;
+
   const gutterEl = document.querySelector('#diff-container .gutter.monaco-editor');
   if (!gutterEl) return;
 
-  gutterEl.querySelectorAll('.chunk-bar').forEach((el) => el.remove());
-
   const changes = getChanges();
   const total = changes.length;
-  if (!total) return;
+
+  const existingBars = new Map();
+  gutterEl.querySelectorAll('.chunk-bar').forEach((bar) => {
+    const idx = Number(bar.getAttribute('data-chunk-index'));
+    if (!Number.isNaN(idx)) existingBars.set(idx, bar);
+  });
+
+  if (!total) {
+    existingBars.forEach((bar) => bar.remove());
+    return;
+  }
 
   const modScrollTop = modifiedEditor.getScrollTop();
   const gutterHeight = gutterEl.clientHeight;
+  const activeIndices = new Set();
 
   changes.forEach((change, idx) => {
+    activeIndices.add(idx);
     const curr = extractChunkMeta(change);
     const top = modifiedEditor.getTopForLineNumber(curr.modTargetLine) - modScrollTop;
-
-    if (top < -24 || top > gutterHeight) return;
 
     const prevIdx = (idx - 1 + total) % total;
     const nextIdx = (idx + 1) % total;
@@ -723,7 +885,6 @@ function renderCustomGutterControls() {
       'data-empty-side': curr.emptySide,
       'data-is-blank-insertion': String(curr.isBlankInsertion),
 
-      // Previous chunk anchor lines & metadata
       'data-prev-index': prevIdx,
       'data-prev-orig-anchor-line': prev.origTargetLine,
       'data-prev-mod-anchor-line': prev.modTargetLine,
@@ -732,7 +893,6 @@ function renderCustomGutterControls() {
       'data-prev-is-blank-insertion': String(prev.isBlankInsertion),
       'data-prev-empty-side': prev.emptySide,
 
-      // Next chunk anchor lines & metadata
       'data-next-index': nextIdx,
       'data-next-orig-anchor-line': next.origTargetLine,
       'data-next-mod-anchor-line': next.modTargetLine,
@@ -743,56 +903,73 @@ function renderCustomGutterControls() {
     };
 
     const applyData = (el) => {
+      if (!el) return;
       Object.entries(sharedData).forEach(([k, v]) => el.setAttribute(k, v));
     };
 
-    const bar = document.createElement('div');
-    bar.className = 'chunk-bar';
-    bar.tabIndex = 0;
+    let bar = existingBars.get(idx);
+
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'chunk-bar';
+      bar.tabIndex = 0;
+
+      const btnL2R = document.createElement('button');
+      btnL2R.className = 'cb-l2r';
+      btnL2R.textContent = '❯';
+      btnL2R.setAttribute('data-action', 'merge-l2r');
+
+      const navCol = document.createElement('div');
+      navCol.className = 'cb-nav';
+
+      const btnUp = document.createElement('button');
+      btnUp.className = 'cb-up';
+      btnUp.textContent = '▲';
+      btnUp.setAttribute('data-action', 'nav-prev');
+
+      const btnDn = document.createElement('button');
+      btnDn.className = 'cb-dn';
+      btnDn.textContent = '▼';
+      btnDn.setAttribute('data-action', 'nav-next');
+
+      navCol.append(btnUp, btnDn);
+
+      const btnR2L = document.createElement('button');
+      btnR2L.className = 'cb-r2l';
+      btnR2L.textContent = '❮';
+      btnR2L.setAttribute('data-action', 'merge-r2l');
+
+      bar.append(btnL2R, navCol, btnR2L);
+      gutterEl.appendChild(bar);
+    }
+
+    const isOutOfBounds = top < -24 || top > gutterHeight;
+    bar.style.display = isOutOfBounds ? 'none' : 'flex';
     bar.style.top = `${top}px`;
+
+    const btnL2R = bar.querySelector('.cb-l2r');
+    const btnR2L = bar.querySelector('.cb-r2l');
+    const btnUp = bar.querySelector('.cb-up');
+    const btnDn = bar.querySelector('.cb-dn');
+    const navCol = bar.querySelector('.cb-nav');
+
+    btnL2R?.setAttribute('title', `Chunk #${idx + 1}: Merge Left → Right`);
+    btnR2L?.setAttribute('title', `Chunk #${idx + 1}: Merge Right → Left`);
+    btnUp?.setAttribute('title', `Prev Diff (#${prevIdx + 1} @ line ${prev.modTargetLine})`);
+    btnDn?.setAttribute('title', `Next Diff (#${nextIdx + 1} @ line ${next.modTargetLine})`);
+
     applyData(bar);
-
-    // 1. Right arrow button: Merge Left -> Right (12px x 24px)
-    const btnL2R = document.createElement('button');
-    btnL2R.className = 'cb-l2r';
-    btnL2R.textContent = '❯';
-    btnL2R.title = `Chunk #${idx + 1}: Merge Left → Right`;
-    btnL2R.setAttribute('data-action', 'merge-l2r');
     applyData(btnL2R);
-
-    // 2. Skip container (12px x 24px) with stacked 12px x 12px triangle buttons
-    const navCol = document.createElement('div');
-    navCol.className = 'cb-nav';
-    applyData(navCol);
-
-    const btnUp = document.createElement('button');
-    btnUp.className = 'cb-up';
-    btnUp.textContent = '▲';
-    btnUp.title = `Prev Diff (#${prevIdx + 1} @ line ${prev.modTargetLine})`;
-    btnUp.setAttribute('data-action', 'nav-prev');
-    applyData(btnUp);
-
-    const btnDn = document.createElement('button');
-    btnDn.className = 'cb-dn';
-    btnDn.textContent = '▼';
-    btnDn.title = `Next Diff (#${nextIdx + 1} @ line ${next.modTargetLine})`;
-    btnDn.setAttribute('data-action', 'nav-next');
-    applyData(btnDn);
-
-    navCol.append(btnUp, btnDn);
-
-    // 3. Left arrow button: Merge Right -> Left (12px x 24px)
-    const btnR2L = document.createElement('button');
-    btnR2L.className = 'cb-r2l';
-    btnR2L.textContent = '❮';
-    btnR2L.title = `Chunk #${idx + 1}: Merge Right → Left`;
-    btnR2L.setAttribute('data-action', 'merge-r2l');
     applyData(btnR2L);
-
-    bar.append(btnL2R, navCol, btnR2L);
-    gutterEl.appendChild(bar);
+    applyData(btnUp);
+    applyData(btnDn);
+    applyData(navCol);
   });
-  // Re-apply focus whenever gutter bars are rebuilt after scroll or async diff update
+
+  existingBars.forEach((bar, idx) => {
+    if (!activeIndices.has(idx)) bar.remove();
+  });
+
   if (keepChunkBarFocused && !document.activeElement?.closest('.monaco-editor .inputarea')) {
     focusCurrentChunkBar();
   }
@@ -833,24 +1010,112 @@ function centerScrollToLines(origLine, modLine, pullUpExtra = false) {
   requestAnimationFrame(() => focusCurrentChunkBar());
 }
 
+const ARROW_TO_BTN = {
+  ArrowRight: '.cb-l2r',
+  ArrowLeft: '.cb-r2l',
+  ArrowUp: '.cb-up',
+  ArrowDown: '.cb-dn',
+};
+
+function isEditableOrControlFocused() {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return false;
+  return Boolean(
+    el.closest('input, textarea, select, dialog, .monaco-editor, .url-recent-dropdown, #dropdown.menu-open')
+  );
+}
+
+function refocusChunkBarFromViewport() {
+  const changes = getChanges();
+  if (!changes.length) return false;
+
+  const gutterEl = document.querySelector('#diff-container .gutter.monaco-editor');
+  if (!gutterEl) return false;
+
+  const gutterRect = gutterEl.getBoundingClientRect();
+  const centerY = gutterRect.top + gutterRect.height * 0.5;
+
+  // 1. Find visible .chunk-bar inside the viewport closest to vertical center
+  let bestIdx = -1;
+  let bestDist = Infinity;
+
+  gutterEl.querySelectorAll('.chunk-bar').forEach((bar) => {
+    if (bar.style.display === 'none') return;
+    const rect = bar.getBoundingClientRect();
+    const isInsideViewport = rect.bottom > gutterRect.top && rect.top < gutterRect.bottom;
+    if (!isInsideViewport) return;
+
+    const barCenterY = rect.top + rect.height * 0.5;
+    const dist = Math.abs(barCenterY - centerY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = Number(bar.getAttribute('data-chunk-index'));
+    }
+  });
+
+  if (bestIdx >= 0) {
+    goToIndex(bestIdx);
+    return true;
+  }
+
+  // 2. Fallback: find the next diff below the current viewport
+  const viewportBottom = modifiedEditor.getScrollTop() + gutterEl.clientHeight;
+  const nextBelowIdx = changes.findIndex((change) => {
+    const meta = extractChunkMeta(change);
+    return modifiedEditor.getTopForLineNumber(meta.modTargetLine) >= viewportBottom;
+  });
+
+  if (nextBelowIdx !== -1) {
+    goToIndex(nextBelowIdx);
+    return true;
+  }
+
+  // 3. Final fallback: jump to the first diff
+  goToIndex(0);
+  return true;
+}
+
 window.addEventListener('keydown', (e) => {
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
 
+  if (e.key === 'Escape') {
+    dismissPopups();
+    e.preventDefault();
+    return;
+  }
+
   const activeBar = document.activeElement?.closest('.chunk-bar');
-  if (!activeBar) return;
 
-  const selectorMap = {
-    ArrowRight: '.cb-l2r',
-    ArrowLeft: '.cb-r2l',
-    ArrowUp: '.cb-up',
-    ArrowDown: '.cb-dn',
-  };
+  if (activeBar) {
+    e.preventDefault();
+    return;
+  }
 
-  const btnSelector = selectorMap[e.key];
+  // Prevent browser scroll on arrow keydown when we're about to refocus a chunk-bar on keyup
+  if (ARROW_TO_BTN[e.key] && !isEditableOrControlFocused() && getChanges().length > 0) {
+    e.preventDefault();
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+
+  const btnSelector = ARROW_TO_BTN[e.key];
   if (!btnSelector) return;
 
-  e.preventDefault();
-  activeBar.querySelector(btnSelector)?.click();
+  const activeBar = document.activeElement?.closest('.chunk-bar');
+
+  // If a .chunk-bar is already focused, trigger its directional action
+  if (activeBar) {
+    e.preventDefault();
+    activeBar.querySelector(btnSelector)?.click();
+    return;
+  }
+
+  // Otherwise, single-action refocus on keyup (no merge/nav click fired yet)
+  if (!isEditableOrControlFocused() && refocusChunkBarFromViewport()) {
+    e.preventDefault();
+  }
 });
 
 // Event Delegation for Custom Gutter Controls & Marker Rail
@@ -1012,28 +1277,141 @@ function mergeCurrentDiff(direction) {
 // ============================================================================
 // 8. Toolbar, URL Fetcher & Local File Picker with Unified Recent History
 // ============================================================================
+function probeCenterAnchor(editor) {
+  const dom = editor.getDomNode();
+  const rect = dom.getBoundingClientRect();
+  const layout = editor.getLayoutInfo();
+  const centerY = Math.round(rect.height * 0.5);
+  const hit = editor.getTargetAtClientPoint(
+    rect.left + layout.contentLeft + 12,
+    rect.top + centerY
+  );
+  const line = hit?.position?.lineNumber || editor.getVisibleRanges()?.at(0)?.startLineNumber || 1;
+  const col = hit?.position?.column || 1;
+  return { centerY, line, col };
+}
+
+function lockScrollUntilConverged(origAnchor, modAnchor, maxMs = 200) {
+  const start = performance.now();
+
+  const pinBoth = () => {
+    const targetOrigTop = Math.max(
+      0,
+      originalEditor.getTopForPosition(origAnchor.line, origAnchor.col) - origAnchor.centerY
+    );
+    const targetModTop = Math.max(
+      0,
+      modifiedEditor.getTopForPosition(modAnchor.line, modAnchor.col) - modAnchor.centerY
+    );
+
+    originalEditor.setScrollTop(targetOrigTop, monaco.editor.ScrollType.Immediate);
+    modifiedEditor.setScrollTop(targetModTop, monaco.editor.ScrollType.Immediate);
+    renderCustomGutterControls();
+    updateMarkers();
+  };
+
+  const tick = () => {
+    const converged = originalEditor.getScrollHeight() === modifiedEditor.getScrollHeight();
+    pinBoth();
+    if (!converged && performance.now() - start < maxMs) {
+      requestAnimationFrame(tick);
+    }
+  };
+
+  requestAnimationFrame(tick);
+}
 
 // Swap Left & Right Panels
 const swapBtn = document.getElementById('swapBtn');
 if (swapBtn) {
   swapBtn.addEventListener('click', (e) => {
     e.preventDefault();
-    const anchor = history.getCurrentAnchor();
     const leftText = originalModel.getValue();
     const rightText = modifiedModel.getValue();
     if (leftText === rightText) return;
 
+    const preOrig = probeCenterAnchor(originalEditor);
+    const preMod = probeCenterAnchor(modifiedEditor);
+    const lockedScrollTop = modifiedEditor.getScrollTop();
+    const anchor = history.getCurrentAnchor();
+
+    if (history.typingTimer) history.commit('typing');
+
+    isSwapping = true;
+    let diffUpdated = false;
+
+    const finishSwap = () => {
+      if (diffUpdated) return;
+      diffUpdated = true;
+      isSwapping = false;
+      diffSub.dispose();
+
+      const targetOrigTop = Math.max(
+        0,
+        originalEditor.getTopForPosition(preMod.line, preMod.col) - preMod.centerY
+      );
+      const targetModTop = Math.max(
+        0,
+        modifiedEditor.getTopForPosition(preOrig.line, preOrig.col) - preOrig.centerY
+      );
+      originalEditor.setScrollTop(targetOrigTop, monaco.editor.ScrollType.Immediate);
+      modifiedEditor.setScrollTop(targetModTop, monaco.editor.ScrollType.Immediate);
+      renderCustomGutterControls();
+      updateMarkers();
+    };
+
+    const diffSub = diffEditor.onDidUpdateDiff(finishSwap);
+
     history.isRestoring = true;
-    originalEditor.executeEdits('swap-panels', [
-      { range: originalModel.getFullModelRange(), text: rightText }
-    ]);
-    modifiedEditor.executeEdits('swap-panels', [
-      { range: modifiedModel.getFullModelRange(), text: leftText }
-    ]);
+    originalModel.setValue(rightText);
+    modifiedModel.setValue(leftText);
     history.isRestoring = false;
+
     history.commit('swap', anchor);
     updateSaveIndicator('a');
     updateSaveIndicator('b');
+
+    originalEditor.setScrollTop(lockedScrollTop, monaco.editor.ScrollType.Immediate);
+    modifiedEditor.setScrollTop(lockedScrollTop, monaco.editor.ScrollType.Immediate);
+
+    const start = performance.now();
+    const holdScrollTick = () => {
+      if (!diffUpdated) {
+        originalEditor.setScrollTop(lockedScrollTop, monaco.editor.ScrollType.Immediate);
+        modifiedEditor.setScrollTop(lockedScrollTop, monaco.editor.ScrollType.Immediate);
+
+        if (performance.now() - start < 350) {
+          requestAnimationFrame(holdScrollTick);
+        } else {
+          finishSwap();
+        }
+      }
+    };
+    requestAnimationFrame(holdScrollTick);
+  });
+}
+
+// Word Wrap Toggle (#word-wrap)
+const wordWrapBtn = document.getElementById('word-wrap');
+if (wordWrapBtn) {
+  document.documentElement.classList.toggle('unwrapped', !isWordWrap);
+  wordWrapBtn.setAttribute('aria-pressed', String(isWordWrap));
+
+  wordWrapBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+
+    const preOrig = probeCenterAnchor(originalEditor);
+    const preMod = probeCenterAnchor(modifiedEditor);
+
+    isWordWrap = !isWordWrap;
+    localStorage.setItem(WRAP_STORAGE_KEY, String(isWordWrap));
+    const wrapMode = isWordWrap ? 'on' : 'off';
+
+    diffEditor.updateOptions({ diffWordWrap: wrapMode });
+    document.documentElement.classList.toggle('unwrapped', !isWordWrap);
+    wordWrapBtn.setAttribute('aria-pressed', String(isWordWrap));
+
+    lockScrollUntilConverged(preOrig, preMod);
   });
 }
 
@@ -1072,21 +1450,6 @@ document.querySelectorAll('.copyBtn').forEach((btn) => {
     }
   });
 });
-
-// Word Wrap Toggle (#word-wrap)
-const wordWrapBtn = document.getElementById('word-wrap');
-if (wordWrapBtn) {
-  wordWrapBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    isWordWrap = !isWordWrap;
-    const wrapMode = isWordWrap ? 'on' : 'off';
-    diffEditor.updateOptions({ diffWordWrap: wrapMode });
-    originalEditor.updateOptions({ wordWrap: wrapMode });
-    modifiedEditor.updateOptions({ wordWrap: wrapMode });
-    document.body.classList.toggle('unwrapped', !isWordWrap);
-    wordWrapBtn.setAttribute('aria-pressed', String(isWordWrap));
-  });
-}
 
 // Clear All (#clearAll)
 const clearAllBtn = document.getElementById('clearAll');
@@ -1301,6 +1664,58 @@ function formatEntryTag(entry) {
   return '';
 }
 
+const FALLBACK_GLOBE_SVG =
+  `data:image/svg+xml,${
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#888888"><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM5.78 8.75a9.64 9.64 0 0 0 1.363 4.177c.255.426.542.832.857 1.215.245-.296.551-.705.857-1.215A9.64 9.64 0 0 0 10.22 8.75Zm4.44-1.5a9.64 9.64 0 0 0-1.363-4.177c-.307-.51-.612-.919-.857-1.215a9.927 9.927 0 0 0-.857 1.215A9.64 9.64 0 0 0 5.78 7.25Zm-5.944 1.5H1.543a6.507 6.507 0 0 0 4.666 5.5c-.123-.181-.24-.365-.352-.552-.715-1.192-1.437-2.874-1.581-4.948Zm-2.733-1.5h2.733c.144-2.074.866-3.756 1.58-4.948.12-.197.237-.381.353-.552a6.507 6.507 0 0 0-4.666 5.5Zm10.181 1.5c-.144 2.074-.866 3.756-1.58 4.948-.12.197-.237.381-.353.552a6.507 6.507 0 0 0 4.666-5.5Zm2.733-1.5a6.507 6.507 0 0 0-4.666-5.5c.123.181.24.365.353.552.714 1.192 1.436 2.874 1.58 4.948Z"/></svg>'
+  )}`;
+
+const FILE_ICON_SVG =
+  '<svg class="url-recent-file-icon" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z"/></svg>';
+
+function getFaviconUrl(pageUrl) {
+  if (typeof chrome === 'undefined' || !chrome.runtime?.id) return '';
+  const faviconUrl = new URL(`chrome-extension://${chrome.runtime.id}/_favicon/`);
+  faviconUrl.searchParams.append('pageUrl', pageUrl);
+  faviconUrl.searchParams.append('size', '16');
+  return faviconUrl.href;
+}
+
+function getGoogleFaviconUrl(pageUrl) {
+  try {
+    const { hostname } = new URL(pageUrl);
+    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(hostname)}&sz=32`;
+  } catch {
+    return '';
+  }
+}
+
+function createUrlFaviconImg(pageUrl) {
+  const img = document.createElement('img');
+  img.className = 'url-recent-favicon';
+  img.width = 14;
+  img.height = 14;
+  img.alt = '';
+  img.loading = 'lazy';
+
+  const chromeSrc = getFaviconUrl(pageUrl);
+  const googleSrc = getGoogleFaviconUrl(pageUrl) || FALLBACK_GLOBE_SVG;
+
+  img.src = chromeSrc || googleSrc;
+
+  img.addEventListener('error', function onErr() {
+    if (img.dataset.fallback === 'google') {
+      img.removeEventListener('error', onErr);
+      img.src = FALLBACK_GLOBE_SVG;
+    } else {
+      img.dataset.fallback = 'google';
+      img.src = googleSrc;
+    }
+  });
+
+  return img;
+}
+
 function loadTextIntoMonaco(model, text, filename = '') {
   model.setValue(text);
   if (langSelect && langSelect.value === 'plaintext') {
@@ -1338,17 +1753,57 @@ const PROVIDER_DOCS = {
 };
 
 let gitSettings = {
-  tokens: {},         // e.g. { "github.com": "ghp_..." }
-  tokenOwners: {},    // e.g. { "github.com": "alice" }
-  onlyOwnRepos: {},   // e.g. { "github.com": true }
+  tokens: {},         // e.g. { "://github.com": "ghp_...", "://github.com": "ghp_..." }
+  tokenOwners: {},    // e.g. { "://github.com": "narcolepticinsomniac" }
+  onlyOwnRepos: {},   // e.g. { "://github.com": true }
   ignoredHosts: [],   // e.g. ["bitbucket.org"]
   ignoredRepos: []    // e.g. ["://github.com"]
 };
+
+function getTokenKey(target) {
+  if (!target) return '';
+  const owner = getRepoOwner(target);
+  return (owner ? `${target.host}/${owner}` : target.host).toLowerCase();
+}
+
+function resolveTokenForTarget(target) {
+  if (!target) return { key: '', token: '' };
+  const scopedKey = getTokenKey(target);
+  if (scopedKey && gitSettings.tokens[scopedKey]) {
+    return { key: scopedKey, token: gitSettings.tokens[scopedKey] };
+  }
+  const hostKey = target.host.toLowerCase();
+  if (gitSettings.tokens[hostKey]) {
+    return { key: hostKey, token: gitSettings.tokens[hostKey] };
+  }
+  return { key: scopedKey || hostKey, token: '' };
+}
 
 async function loadGitSettings() {
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     const res = await chrome.storage.local.get({ gitSettings });
     gitSettings = { ...gitSettings, ...res.gitSettings };
+
+    // Migrate legacy host-only keys (e.g. "github.com") to "://github.com<owner>" when owner is known
+    let migrated = false;
+    for (const key of Object.keys(gitSettings.tokens)) {
+      if (!key.includes('/') && gitSettings.tokenOwners[key]) {
+        const owner = gitSettings.tokenOwners[key].toLowerCase();
+        const scopedKey = `${key.toLowerCase()}/${owner}`;
+        if (!gitSettings.tokens[scopedKey]) {
+          gitSettings.tokens[scopedKey] = gitSettings.tokens[key];
+          gitSettings.tokenOwners[scopedKey] = owner;
+          if (key in gitSettings.onlyOwnRepos) {
+            gitSettings.onlyOwnRepos[scopedKey] = gitSettings.onlyOwnRepos[key];
+          }
+        }
+        delete gitSettings.tokens[key];
+        delete gitSettings.tokenOwners[key];
+        delete gitSettings.onlyOwnRepos[key];
+        migrated = true;
+      }
+    }
+    if (migrated) await persistGitSettings();
   }
   updateSaveIndicator('a');
   updateSaveIndicator('b');
@@ -1380,8 +1835,9 @@ function isGitTargetIgnored(target) {
   if (gitSettings.ignoredHosts.includes(target.host)) return true;
   if (gitSettings.ignoredRepos.includes(getRepoKey(target))) return true;
 
-  if (gitSettings.onlyOwnRepos[target.host]) {
-    const knownOwner = gitSettings.tokenOwners[target.host];
+  const { key } = resolveTokenForTarget(target);
+  if (gitSettings.onlyOwnRepos[key]) {
+    const knownOwner = gitSettings.tokenOwners[key];
     const repoOwner = getRepoOwner(target);
     if (knownOwner && repoOwner && knownOwner !== repoOwner) return true;
   }
@@ -1415,7 +1871,8 @@ function updateSaveIndicator(side) {
       saveBtn.classList.add('hidden');
       return;
     }
-    const hasWriteAccess = Boolean(gitSettings.tokens[gitMeta.target.host]) && gitMeta.canWrite !== false;
+    const { token } = resolveTokenForTarget(gitMeta.target);
+    const hasWriteAccess = Boolean(token) && gitMeta.canWrite !== false;
     saveBtn.classList.toggle('needs-auth', !hasWriteAccess);
     saveBtn.title = hasWriteAccess
       ? `Commit changes to ${gitMeta.target.branch} (${gitMeta.target.host})`
@@ -1569,7 +2026,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
           gitTarget.host = 'github.com';
           gitTarget.webOrigin = 'https://github.com';
         }
-        const token = gitSettings.tokens[gitTarget.host] || '';
+        const { token } = resolveTokenForTarget(gitTarget);
         const { content, sha, canWrite } = await fetchGitFile(gitTarget, token);
         ACTIVE_GIT_META[side] = { target: gitTarget, sha, lastSavedText: content, canWrite };
         saveRecentEntry({ id: url, type: 'url', url });
@@ -1606,11 +2063,24 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
       item.className = 'url-recent-item';
       const labelSpan = document.createElement('span');
       labelSpan.className = 'url-recent-label';
+      const textSpan = document.createElement('span');
+      textSpan.className = 'url-recent-text';
+
       const tag = formatEntryTag(entry);
       const isFile = entry.type === 'file';
       const meta = isFile ? formatFileMeta(entry.size, entry.lastModified) : '';
-      labelSpan.textContent = isFile ? `📄 ${entry.name}${tag}${meta}` : `${entry.url}${tag}`;
+
+      if (isFile) {
+        labelSpan.insertAdjacentHTML('afterbegin', FILE_ICON_SVG);
+        textSpan.textContent = `${entry.name}${tag}${meta}`;
+      } else {
+        labelSpan.appendChild(createUrlFaviconImg(entry.url));
+        textSpan.textContent = `${entry.url}${tag}`;
+      }
+
+      labelSpan.appendChild(textSpan);
       item.title = `${isFile ? entry.displayUrl : entry.url}${tag}${meta}`;
+
       item.addEventListener('click', () => {
         input.value = isFile ? entry.displayUrl : entry.url;
         if (isFile) input.dataset.handleId = entry.id;
@@ -1678,12 +2148,70 @@ menuBtn.addEventListener('click', () => {
   if (!document.querySelector('.menu-open')) menuBtn.blur();
 });
 
-document.addEventListener('click', (e) => {
-  if (!e.target.closest('#langSelect') && langSelect.classList.contains('select-open')) langSelect.classList.remove('select-open');
+function dismissPopups(e = null) {
+  const target = e?.target || null;
+
+  if ((!target || !target.closest('#langSelect')) && langSelect.classList.contains('select-open')) {
+    langSelect.classList.remove('select-open');
+  }
+
   const menuOpen = document.querySelector('.menu-open');
-  if (menuOpen && !e.target.closest('#dropdown')) menuOpen.classList.remove('menu-open');
-  if (!document.querySelector('.url-recent-dropdown:not(.hidden)')) return;
-  if (!e.target.closest('.url-recent-dropdown')) document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+  if (menuOpen && (!target || !target.closest('#dropdown'))) {
+    menuOpen.classList.remove('menu-open');
+  }
+
+  if (
+    document.querySelector('.url-recent-dropdown:not(.hidden)') &&
+    (!target || !target.closest('.url-recent-dropdown, .url-recent-btn'))
+  ) {
+    document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+  }
+
+  // Note: For <dialog.showModal()>, clicking the ::backdrop sets target === dialog itself
+  document.querySelectorAll('dialog.git-dialog[open]').forEach((dialog) => {
+    let shouldClose = !target;
+    if (target && target === dialog && typeof e.clientX === 'number') {
+      const rect = dialog.getBoundingClientRect();
+      shouldClose =
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom;
+    }
+    if (shouldClose) {
+      dialog.dispatchEvent(new Event('cancel'));
+      if (dialog.isConnected) {
+        dialog.close();
+        dialog.remove();
+      }
+    }
+  });
+}
+
+document.addEventListener('mousedown', (e) => dismissPopups(e));
+
+// Prevent bare gutter clicks from focusing modifiedEditor & jumping cursor to EOF
+['pointerdown', 'mousedown', 'mouseup', 'click'].forEach((evtName) => {
+  window.addEventListener(
+    evtName,
+    (e) => {
+      const inGutter = e.target.closest?.('.gutter.monaco-editor');
+      if (!inGutter) return;
+      if (e.target.closest('.chunk-bar')) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      if (evtName === 'pointerdown' || evtName === 'mousedown') {
+        keepChunkBarFocused = false;
+        if (document.activeElement && document.activeElement !== document.body) {
+          document.activeElement.blur();
+        }
+      }
+    },
+    true
+  );
 });
 
 document.querySelectorAll('.file-open-btn').forEach((btn) => {
@@ -2043,6 +2571,7 @@ function updateMarkers() {
     markerTrack.appendChild(marker);
   });
 }
+
 (function initGitSettingsMenuItem() {
   const dropdownMenu = document.querySelector('#dropdown .dropdown-items');
   if (!dropdownMenu) return;
@@ -2067,17 +2596,22 @@ function updateMarkers() {
     dialog.className = 'git-dialog';
 
     const render = () => {
-      const tokenHosts = Object.keys(gitSettings.tokens);
-      const renderChips = (items, type) =>
+      const tokenKeys = Object.keys(gitSettings.tokens);
+      const formatTokenLabel = (key) => {
+        const owner = gitSettings.tokenOwners[key];
+        if (!key.includes('/') && owner) return `${key}/${owner}`;
+        return key;
+      };
+      const renderChips = (items, type, labelFn = (v) => v) =>
         (items.length
-          ? items.map((v) => `<span class="git-rule-chip">${v} <button type="button" data-type="${type}" data-val="${v}">×</button></span>`).join('')
+          ? items.map((v) => `<span class="git-rule-chip">${labelFn(v)} <button type="button" data-type="${type}" data-val="${v}">×</button></span>`).join('')
           : '<span style="color:var(--text-muted);font-size:11px;">None</span>');
 
       dialog.innerHTML = `
         <h3>Git Tokens &amp; Ignore Rules</h3>
         <div class="git-rules-section">
           <strong>Saved Tokens:</strong>
-          <div>${renderChips(tokenHosts, 'token')}</div>
+          <div>${renderChips(tokenKeys, 'token', formatTokenLabel)}</div>
         </div>
         <div class="git-rules-section">
           <strong>Ignored Providers:</strong>

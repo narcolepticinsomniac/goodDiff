@@ -159,6 +159,13 @@ select:hover {
 .gutter.monaco-editor .gutterItem {
   display: none !important;
 }
+#diff-container .monaco-editor .line-insert,
+#diff-container .monaco-editor .line-delete,
+#diff-container .monaco-editor .char-insert,
+#diff-container .monaco-editor .char-delete,
+#diff-container .monaco-editor .view-zones > div {
+  transition: background-color 0.08s ease-out, opacity 0.08s ease-out;
+}
 /* Single flat 35px x 24px horizontal container */
 .chunk-bar {
   position: absolute;
@@ -442,8 +449,8 @@ header .buttons button {
 header .buttons button:hover {
   color: var(--text-strong) !important;
 }
-body:not(.unwrapped) #unwrapped,
-body.unwrapped #wrapped,
+html:not(.unwrapped) #unwrapped,
+html.unwrapped #wrapped,
 .hidden {
   display: none !important;
 }
@@ -463,10 +470,28 @@ body.unwrapped #wrapped,
   color: var(--text-strong);
 }
 .url-recent-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.url-recent-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
   flex: 1;
+}
+.url-recent-favicon,
+.url-recent-file-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.url-recent-favicon {
+  border-radius: 2px;
+  object-fit: contain;
 }
 .url-recent-actions {
   display: flex;
