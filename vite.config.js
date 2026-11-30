@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'path';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { build as esbuild } from 'esbuild';
 
 const WORKER_MAP = {
@@ -125,6 +125,12 @@ export default defineConfig({
         copyFileSync(
           resolve(import.meta.dirname, 'src/theme-preload.js'),
           resolve(import.meta.dirname, 'dist/theme-preload.js')
+        );
+        // 2. Copy your icons folder into dist/icons
+        cpSync(
+          resolve(import.meta.dirname, 'src/icons'),
+          resolve(import.meta.dirname, 'dist/icons'),
+          { recursive: true }
         );
       }
     }
