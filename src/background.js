@@ -1,16 +1,17 @@
 const ICON_PATH =
   'M1 1.75C1 .784 1.784 0 2.75 0h7.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V4.664a.25.25 0 0 0-.073-.177l-2.914-2.914a.25.25 0 0 0-.177-.073ZM8 3.25a.75.75 0 0 1 .75.75v1.5h1.5a.75.75 0 0 1 0 1.5h-1.5v1.5a.75.75 0 0 1-1.5 0V7h-1.5a.75.75 0 0 1 0-1.5h1.5V4A.75.75 0 0 1 8 3.25Zm-3 8a.75.75 0 0 1 .75-.75h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1-.75-.75Z';
 
+const MENU_PARENT = 'gooddiff-parent';
+const MENU_OPEN_DIRECT = 'gooddiff-open-direct';
+const MENU_QUEUE = 'gooddiff-queue';
+const MENU_PAIR_NOW = 'gooddiff-pair-now';
+const MENU_CLEAR_QUEUE = 'gooddiff-clear-queue';
+
+const STAGED_KEY = 'gooddiffStagedItem';
+const LAUNCH_KEY = 'gooddiffPendingLaunch';
+
 chrome.action.onClicked.addListener(() => {
   chrome.tabs.create({ url: chrome.runtime.getURL('editor.html') });
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  setIcon();
-});
-
-chrome.runtime.onInstalled.addListener(() => {
-  setIcon();
 });
 
 chrome.storage.sync.onChanged.addListener((changes) => {
@@ -44,15 +45,6 @@ async function setIcon() {
 
   chrome.action.setIcon({ imageData });
 }
-
-const MENU_PARENT = 'gooddiff-parent';
-const MENU_OPEN_DIRECT = 'gooddiff-open-direct';
-const MENU_QUEUE = 'gooddiff-queue';
-const MENU_PAIR_NOW = 'gooddiff-pair-now';
-const MENU_CLEAR_QUEUE = 'gooddiff-clear-queue';
-
-const STAGED_KEY = 'gooddiffStagedItem';
-const LAUNCH_KEY = 'gooddiffPendingLaunch';
 
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
@@ -90,6 +82,8 @@ function setupContextMenus() {
       title: 'Clear queued item',
       contexts: ['selection', 'link'],
       visible: false
+    }, () => {
+      syncMenuState();
     });
   });
 }
@@ -98,26 +92,31 @@ async function syncMenuState() {
   const { [STAGED_KEY]: staged } = await chrome.storage.local.get(STAGED_KEY);
   const hasStaged = Boolean(staged);
 
-  chrome.contextMenus.update(MENU_QUEUE, {
-    title: hasStaged ? 'Replace queued item' : 'Queue to pair (Left)'
-  });
-  chrome.contextMenus.update(MENU_PAIR_NOW, {
-    visible: hasStaged,
-    title: hasStaged
-      ? `Complete pair with "${staged.label}"`
-      : 'Complete pair with queued item'
-  });
-  chrome.contextMenus.update(MENU_CLEAR_QUEUE, {
-    visible: hasStaged
-  });
+  try {
+    await chrome.contextMenus.update(MENU_QUEUE, {
+      title: hasStaged ? 'Replace queued item' : 'Queue to pair (Left)'
+    });
+    await chrome.contextMenus.update(MENU_PAIR_NOW, {
+      visible: hasStaged,
+      title: hasStaged
+        ? `Complete pair with "${staged.label}"`
+        : 'Complete pair with queued item'
+    });
+    await chrome.contextMenus.update(MENU_CLEAR_QUEUE, {
+      visible: hasStaged
+    });
+  } catch {
+    setupContextMenus();
+  }
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  setIcon();
   setupContextMenus();
-  syncMenuState();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  setIcon();
   syncMenuState();
 });
 
@@ -136,8 +135,7 @@ function extractPayload(info) {
 
 async function openEditorWithPayload(payload) {
   await chrome.storage.local.set({ [LAUNCH_KEY]: payload });
-  const editorUrl = chrome.runtime.getURL('editor.html');
-  await chrome.tabs.create({ url: editorUrl });
+  await chrome.tabs.create({ url: chrome.runtime.getURL('editor.html') });
 }
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
@@ -166,10 +164,9 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     await chrome.storage.local.remove(STAGED_KEY);
     await syncMenuState();
 
-    if (staged) {
-      await openEditorWithPayload({ left: staged, right: item });
-    } else {
-      await openEditorWithPayload({ left: item, right: null });
-    }
+    await openEditorWithPayload({
+      left: staged || item,
+      right: staged ? item : null
+    });
   }
 });

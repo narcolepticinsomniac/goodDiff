@@ -11,6 +11,10 @@ export function base64ToUtf8(b64) {
   return new TextDecoder().decode(bytes);
 }
 
+function encodeGitPath(filePath) {
+  return filePath.split('/').map(encodeURIComponent).join('/');
+}
+
 const GH_API = ['https://api', 'github', 'com'].join('.');
 const BB_API = `${['https://api', 'bitbucket', 'org'].join('.')  }/2.0`;
 
@@ -101,7 +105,7 @@ export async function fetchGitFile(target, token) {
     if (token) {
       headers.Authorization = `Bearer ${token}`;
       const repoUrl = `${target.origin}/repos/${target.owner}/${target.repo}`;
-      const fileUrl = `${repoUrl}/contents/${encodeURI(target.path)}?ref=${encodeURIComponent(target.branch)}`;
+      const fileUrl = `${repoUrl}/contents/${encodeGitPath(target.path)}?ref=${encodeURIComponent(target.branch)}`;
 
       const [fileRes, repoRes] = await Promise.all([
         fetch(fileUrl, { headers }),
@@ -121,7 +125,7 @@ export async function fetchGitFile(target, token) {
       }
     }
 
-    const rawUrl = `${GH_RAW}/${target.owner}/${target.repo}/${encodeURIComponent(target.branch)}/${encodeURI(target.path)}`;
+    const rawUrl = `${GH_RAW}/${target.owner}/${target.repo}/${encodeGitPath(target.branch)}/${encodeGitPath(target.path)}`;
     const rawRes = await fetch(rawUrl);
     if (!rawRes.ok) throw new Error(`GITHUB HTTP ${rawRes.status}`);
     return { content: await rawRes.text(), sha: null, canWrite: false };
@@ -129,7 +133,7 @@ export async function fetchGitFile(target, token) {
 
   if (target.provider === 'gitea') {
     if (token) headers.Authorization = `token ${token}`;
-    const apiUrl = `${target.origin}/api/v1/repos/${target.owner}/${target.repo}/contents/${encodeURI(target.path)}?ref=${encodeURIComponent(target.branch)}`;
+    const apiUrl = `${target.origin}/api/v1/repos/${target.owner}/${target.repo}/contents/${encodeGitPath(target.path)}?ref=${encodeURIComponent(target.branch)}`;
     const res = await fetch(apiUrl, { headers });
     if (!res.ok) throw new Error(`GITEA HTTP ${res.status}`);
     const data = await res.json();
@@ -151,7 +155,7 @@ export async function fetchGitFile(target, token) {
     if (token) {
       headers.Authorization = token.includes(':') ? `Basic ${btoa(token)}` : `Bearer ${token}`;
     }
-    const apiUrl = `${target.origin}/repositories/${target.owner}/${target.repo}/src/${encodeURIComponent(target.branch)}/${encodeURI(target.path)}`;
+    const apiUrl = `${target.origin}/repositories/${target.owner}/${target.repo}/src/${encodeGitPath(target.branch)}/${encodeGitPath(target.path)}`;
     const res = await fetch(apiUrl, { headers });
     if (!res.ok) throw new Error(`Bitbucket HTTP ${res.status}`);
     return { content: await res.text(), sha: null, canWrite: Boolean(token) };
@@ -165,7 +169,7 @@ export async function commitGitFile(target, token, newContent, message, sha = nu
 
   if (target.provider === 'github' || target.provider === 'gitea') {
     const base = target.provider === 'github' ? target.origin : `${target.origin}/api/v1`;
-    const apiUrl = `${base}/repos/${target.owner}/${target.repo}/contents/${encodeURI(target.path)}`;
+    const apiUrl = `${base}/repos/${target.owner}/${target.repo}/contents/${encodeGitPath(target.path)}`;
     const res = await fetch(apiUrl, {
       method: 'PUT',
       headers: {

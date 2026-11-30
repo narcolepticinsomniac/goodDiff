@@ -238,6 +238,9 @@ class CrossPanelHistory {
       type,
       anchor: explicitAnchor || this.getCurrentAnchor()
     });
+    if (this.stack.length > 100) {
+      this.stack.shift();
+    }
     this.index = this.stack.length - 1;
   }
 
@@ -603,7 +606,7 @@ function detectLanguageFromText(text, filename = '') {
     try { JSON.parse(trimmed); return 'json'; } catch (_) {}
   }
   if (/^<!DOCTYPE html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) return 'html';
-  if (/^<\?xml/i.test(trimmed) || (/^<[a-zA-Z0-9_-]+[\s>]/.test(trimmed) && new RegExp('</[a-zA-Z0-9_-]+>\$').test(trimmed))) return 'xml';
+  if (/^<\?xml/i.test(trimmed) || (/^<[a-zA-Z0-9_-]+[\s>]/.test(trimmed) && /<\/[a-zA-Z0-9_-]+>$/.test(trimmed))) return 'xml';
 
   // 3. Systems & compiled languages
   if (/^\s*#include\s*[<"]/m.test(trimmed)) {
@@ -617,14 +620,14 @@ function detectLanguageFromText(text, filename = '') {
   // 4. Scripting & web languages
   if (/^#!.*\b(bash|sh|zsh)\b/m.test(trimmed) || /^\s*(export\s+\w+=|if\s+\[\s+|fi\b|echo\s+["'\$])/m.test(trimmed)) return 'shell';
   if (/^<\?php/i.test(trimmed)) return 'php';
-  if (/^(def |class |import |from .+ import )/m.test(trimmed) && new RegExp(':\\s*\$', 'm').test(trimmed)) return 'python';
+  if (/^(def |class |import |from .+ import )/m.test(trimmed) && /:\s*$/m.test(trimmed)) return 'python';
   if (/^(interface |type |enum )/m.test(trimmed) || /:\s*(string|number|boolean|any|void)\b/.test(trimmed)) return 'typescript';
   if (/^(const |let |var |function |import .+ from |export )/m.test(trimmed)) return 'javascript';
-  if (/^[.#a-zA-Z0-9_-]+\s*\{[\s\(\S\)]*:\s*[^;]+;[\s\(\S\)]*\}/m.test(trimmed)) return 'css';
+  if (/^[.#a-zA-Z0-9_-]+\s*\{[\s\S]*?:\s*[^;]+;[\s\S]*?\}/m.test(trimmed)) return 'css';
   if (/^\s*(SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE TABLE|ALTER TABLE)\b/i.test(trimmed)) return 'sql';
 
   // 5. Config & Docs
-  if (new RegExp('^---\\s*\$', 'm').test(trimmed) || (/^[a-zA-Z0-9_-]+:\s+[^\s]/m.test(trimmed) && !/[{};]/.test(trimmed))) return 'yaml';
+  if (/^---\s*$/m.test(trimmed) || (/^[a-zA-Z0-9_-]+:\s+[^\s]/m.test(trimmed) && !/[{};]/.test(trimmed))) return 'yaml';
   if (/^#{1,6}\s+[^\s]/m.test(trimmed) && /(\*\*|__|```|\[.+\]\(.+\))/.test(trimmed)) return 'markdown';
 
   return null;
@@ -676,20 +679,20 @@ function openGitAuthModal(target) {
     const dialog = document.createElement('dialog');
     dialog.className = 'git-dialog';
     dialog.innerHTML = `
-      <h3>Connect ${info.label} Write Access</h3>
-      <p>${info.hint}</p>
-      <p><a href="${settingsUrl}" target="_blank" rel="noopener noreferrer">Generate a token on ${target.host} ↗</a></p>
+      <h3 id="git-modal-title"></h3>
+      <p id="git-modal-hint"></p>
+      <p><a id="git-modal-link" target="_blank" rel="noopener noreferrer"></a></p>
       <div class="git-dialog-field">
-        <input type="password" id="git-token-input" placeholder="Paste access token for ${scopeLabel}..." autocomplete="off" />
+        <input type="password" id="git-token-input" autocomplete="off" />
       </div>
       <label class="git-dialog-check">
         <input type="checkbox" id="git-only-own-check" checked />
-        <span>Restrict this token to repositories under ${scopeLabel}</span>
+        <span id="git-modal-scope"></span>
       </label>
       <div class="git-dialog-actions">
         <div class="git-dialog-ignore-group">
           <button type="button" class="git-dialog-btn-muted" id="git-ignore-repo">Ignore repo</button>
-          <button type="button" class="git-dialog-btn-muted" id="git-ignore-host">Ignore ${target.host}</button>
+          <button type="button" class="git-dialog-btn-muted" id="git-ignore-host"></button>
         </div>
         <div style="display:flex;gap:6px;">
           <button type="button" id="git-cancel-btn">Cancel</button>
@@ -697,6 +700,15 @@ function openGitAuthModal(target) {
         </div>
       </div>
     `;
+
+    dialog.querySelector('#git-modal-title').textContent = `Connect ${info.label} Write Access`;
+    dialog.querySelector('#git-modal-hint').textContent = info.hint;
+    const linkEl = dialog.querySelector('#git-modal-link');
+    linkEl.href = settingsUrl;
+    linkEl.textContent = `Generate a token on ${target.host} ↗`;
+    dialog.querySelector('#git-token-input').placeholder = `Paste access token for ${scopeLabel}...`;
+    dialog.querySelector('#git-modal-scope').textContent = `Restrict this token to repositories under ${scopeLabel}`;
+    dialog.querySelector('#git-ignore-host').textContent = `Ignore ${target.host}`;
 
     document.body.appendChild(dialog);
     const cleanup = (result) => { dialog.close(); dialog.remove(); resolve(result); };
@@ -2758,10 +2770,12 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
     const opt = document.createElement('div');
     opt.className = `theme-submenu-option ${t.id === activeThemeId ? 'active' : ''}`;
     opt.dataset.themeId = t.id;
-    opt.innerHTML = `
-      <span>${t.name}</span>
-      <span class="theme-check">${t.id === activeThemeId ? '✓' : ''}</span>
-    `;
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = t.name;
+    const checkSpan = document.createElement('span');
+    checkSpan.className = 'theme-check';
+    checkSpan.textContent = t.id === activeThemeId ? '✓' : '';
+    opt.append(nameSpan, checkSpan);
     opt.addEventListener('click', (e) => {
       e.stopPropagation();
       applyEditorTheme(t.id);
@@ -2876,29 +2890,51 @@ function updateMarkers() {
         if (!key.includes('/') && owner) return `${key}/${owner}`;
         return key;
       };
-      const renderChips = (items, type, labelFn = (v) => v) =>
-        (items.length
-          ? items.map((v) => `<span class="git-rule-chip">${labelFn(v)} <button type="button" data-type="${type}" data-val="${v}">×</button></span>`).join('')
-          : '<span style="color:var(--text-muted);font-size:11px;">None</span>');
-
       dialog.innerHTML = `
         <h3>Git Tokens &amp; Ignore Rules</h3>
         <div class="git-rules-section">
           <strong>Saved Tokens:</strong>
-          <div>${renderChips(tokenKeys, 'token', formatTokenLabel)}</div>
+          <div id="git-chips-tokens"></div>
         </div>
         <div class="git-rules-section">
           <strong>Ignored Providers:</strong>
-          <div>${renderChips(gitSettings.ignoredHosts, 'host')}</div>
+          <div id="git-chips-hosts"></div>
         </div>
         <div class="git-rules-section">
           <strong>Ignored Repositories:</strong>
-          <div>${renderChips(gitSettings.ignoredRepos, 'repo')}</div>
+          <div id="git-chips-repos"></div>
         </div>
         <div class="git-dialog-actions" style="justify-content:flex-end;">
           <button type="button" class="git-dialog-btn-primary" id="git-rules-close">Done</button>
         </div>
       `;
+
+      const fillChips = (selector, items, type, labelFn = (v) => v) => {
+        const container = dialog.querySelector(selector);
+        if (!items.length) {
+          const empty = document.createElement('span');
+          empty.style.cssText = 'color:var(--text-muted);font-size:11px;';
+          empty.textContent = 'None';
+          container.appendChild(empty);
+          return;
+        }
+        items.forEach((v) => {
+          const chip = document.createElement('span');
+          chip.className = 'git-rule-chip';
+          chip.append(document.createTextNode(`${labelFn(v)} `));
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.type = type;
+          btn.dataset.val = v;
+          btn.textContent = '×';
+          chip.appendChild(btn);
+          container.appendChild(chip);
+        });
+      };
+
+      fillChips('#git-chips-tokens', tokenKeys, 'token', formatTokenLabel);
+      fillChips('#git-chips-hosts', gitSettings.ignoredHosts, 'host');
+      fillChips('#git-chips-repos', gitSettings.ignoredRepos, 'repo');
 
       dialog.querySelectorAll('.git-rule-chip button').forEach((btn) => {
         btn.addEventListener('click', async () => {
