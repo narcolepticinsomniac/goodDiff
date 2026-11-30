@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "goodDiff",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Side-by-side Monaco 0.58.0 diff editor with bi-directional merge and full navigation.",
   "homepage_url": "https://github.com/narcolepticinsomniac/goodDiff",
   "action": {
