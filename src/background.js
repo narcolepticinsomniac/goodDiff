@@ -44,3 +44,132 @@ async function setIcon() {
 
   chrome.action.setIcon({ imageData });
 }
+
+const MENU_PARENT = 'gooddiff-parent';
+const MENU_OPEN_DIRECT = 'gooddiff-open-direct';
+const MENU_QUEUE = 'gooddiff-queue';
+const MENU_PAIR_NOW = 'gooddiff-pair-now';
+const MENU_CLEAR_QUEUE = 'gooddiff-clear-queue';
+
+const STAGED_KEY = 'gooddiffStagedItem';
+const LAUNCH_KEY = 'gooddiffPendingLaunch';
+
+function setupContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: MENU_PARENT,
+      title: 'goodDiff',
+      contexts: ['selection', 'link']
+    });
+
+    chrome.contextMenus.create({
+      id: MENU_OPEN_DIRECT,
+      parentId: MENU_PARENT,
+      title: 'Open directly',
+      contexts: ['selection', 'link']
+    });
+
+    chrome.contextMenus.create({
+      id: MENU_QUEUE,
+      parentId: MENU_PARENT,
+      title: 'Queue to pair (Left)',
+      contexts: ['selection', 'link']
+    });
+
+    chrome.contextMenus.create({
+      id: MENU_PAIR_NOW,
+      parentId: MENU_PARENT,
+      title: 'Complete pair with queued item',
+      contexts: ['selection', 'link'],
+      visible: false
+    });
+
+    chrome.contextMenus.create({
+      id: MENU_CLEAR_QUEUE,
+      parentId: MENU_PARENT,
+      title: 'Clear queued item',
+      contexts: ['selection', 'link'],
+      visible: false
+    });
+  });
+}
+
+async function syncMenuState() {
+  const { [STAGED_KEY]: staged } = await chrome.storage.local.get(STAGED_KEY);
+  const hasStaged = Boolean(staged);
+
+  chrome.contextMenus.update(MENU_QUEUE, {
+    title: hasStaged ? 'Replace queued item' : 'Queue to pair (Left)'
+  });
+  chrome.contextMenus.update(MENU_PAIR_NOW, {
+    visible: hasStaged,
+    title: hasStaged
+      ? `Complete pair with "${staged.label}"`
+      : 'Complete pair with queued item'
+  });
+  chrome.contextMenus.update(MENU_CLEAR_QUEUE, {
+    visible: hasStaged
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setupContextMenus();
+  syncMenuState();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  syncMenuState();
+});
+
+function extractPayload(info) {
+  if (info.linkUrl) {
+    const clean = info.linkUrl.split(/[?#]/)[0];
+    const label = clean.split('/').filter(Boolean).pop() || info.linkUrl;
+    return { type: 'url', value: info.linkUrl, label: label.slice(0, 32) };
+  }
+  if (info.selectionText) {
+    const firstLine = info.selectionText.trim().split(/\r?\n/)[0] || 'Selection';
+    return { type: 'text', value: info.selectionText, label: firstLine.slice(0, 32) };
+  }
+  return null;
+}
+
+async function openEditorWithPayload(payload) {
+  await chrome.storage.local.set({ [LAUNCH_KEY]: payload });
+  const editorUrl = chrome.runtime.getURL('editor.html');
+  await chrome.tabs.create({ url: editorUrl });
+}
+
+chrome.contextMenus.onClicked.addListener(async (info) => {
+  if (info.menuItemId === MENU_CLEAR_QUEUE) {
+    await chrome.storage.local.remove(STAGED_KEY);
+    await syncMenuState();
+    return;
+  }
+
+  const item = extractPayload(info);
+  if (!item) return;
+
+  if (info.menuItemId === MENU_OPEN_DIRECT) {
+    await openEditorWithPayload({ left: item, right: null });
+    return;
+  }
+
+  if (info.menuItemId === MENU_QUEUE) {
+    await chrome.storage.local.set({ [STAGED_KEY]: item });
+    await syncMenuState();
+    return;
+  }
+
+  if (info.menuItemId === MENU_PAIR_NOW) {
+    const { [STAGED_KEY]: staged } = await chrome.storage.local.get(STAGED_KEY);
+    await chrome.storage.local.remove(STAGED_KEY);
+    await syncMenuState();
+
+    if (staged) {
+      await openEditorWithPayload({ left: staged, right: item });
+    } else {
+      await openEditorWithPayload({ left: item, right: null });
+    }
+  }
+});

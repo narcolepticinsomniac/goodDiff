@@ -118,6 +118,126 @@ a {
 .gutter {
   background-image: var(--texture);
 }
+/* Custom CSS Hints Reference Box */
+/* Disable header & gutter pattern texture when toggled off */
+html.no-texture #toolbar,
+html.no-texture .gutter {
+  background-image: none !important;
+}
+/* Floating, Movable, Resizable Custom CSS Panel */
+.custom-css-panel {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: 440px;
+  height: 400px;
+  min-width: 300px;
+  min-height: 280px;
+  max-width: 92vw;
+  max-height: 88vh;
+  resize: both;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-menu);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  box-shadow: var(--shadow-dropdown);
+  z-index: 2147483646;
+  font-size: 13px;
+}
+.custom-css-textarea {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  resize: none;
+  box-sizing: border-box;
+  background: var(--vscode-editor-background, #1e1e1e);
+  color: var(--text-strong);
+  border: 1px solid var(--border-control);
+  border-radius: 4px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  tab-size: 2;
+}
+.custom-css-textarea:focus {
+  outline: none;
+  border-color: var(--accent-border);
+}
+.custom-css-textarea.init::-webkit-input-placeholder {
+  opacity: 0;
+}
+.custom-css-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: var(--bg-menu-footer);
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+}
+.custom-css-header:active {
+  cursor: grabbing;
+}
+.custom-css-header h3 {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-strong);
+}
+.custom-css-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 10px 14px 12px;
+}
+.custom-css-hints {
+  margin-bottom: 8px;
+  font-size: 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 5px 8px;
+  background: rgba(127, 127, 127, 0.08);
+  flex-shrink: 0;
+}
+.custom-css-hints summary {
+  cursor: pointer;
+  user-select: none;
+  opacity: 0.85;
+  font-weight: 500;
+}
+.custom-css-hints-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(127, 127, 127, 0.2);
+  align-items: center;
+}
+.custom-css-hints-grid code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  opacity: 0.95;
+}
+.custom-css-hints-grid span {
+  opacity: 0.72;
+}
+#diff-container .monaco-editor.file-drop-active::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border: 2px dashed var(--accent-border);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  pointer-events: none;
+  z-index: 100;
+}
 .group {
   display: flex;
   align-items: center;
@@ -499,15 +619,20 @@ html.unwrapped #wrapped,
   gap: 4px;
   flex-shrink: 0;
 }
+.url-recent-pair-btn,
 .url-recent-edit-btn,
 .url-recent-delete-btn {
   all: unset;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 2px 5px;
   border-radius: 3px;
   font-size: 11px;
   color: var(--text-muted);
   cursor: pointer;
 }
+.url-recent-pair-btn:hover,
 .url-recent-edit-btn:hover {
   background: var(--bg-control-hover);
   color: var(--text-strong);

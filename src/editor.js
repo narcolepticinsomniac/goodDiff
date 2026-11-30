@@ -53,6 +53,31 @@ const modifiedModel = monaco.editor.createModel('', 'plaintext');
 
 const WRAP_STORAGE_KEY = 'monaco-diff-word-wrap';
 let isWordWrap = localStorage.getItem(WRAP_STORAGE_KEY) !== 'false';
+const TEXTURE_STORAGE_KEY = 'monaco-diff-texture';
+const CUSTOM_CSS_KEY = 'monaco-diff-custom-css';
+
+let isTextureEnabled = localStorage.getItem(TEXTURE_STORAGE_KEY) !== 'false';
+document.documentElement.classList.toggle('no-texture', !isTextureEnabled);
+
+function applyUserCustomCss(cssText) {
+  let styleEl = document.getElementById('user-custom-css');
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = 'user-custom-css';
+    document.head.appendChild(styleEl);
+  }
+  styleEl.textContent = cssText || '';
+}
+
+// Synchronous restore from localStorage cache for 0ms paint, then sync from chrome.storage.local
+applyUserCustomCss(localStorage.getItem(CUSTOM_CSS_KEY) || '');
+if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+  chrome.storage.local.get({ [CUSTOM_CSS_KEY]: '' }, (res) => {
+    const storedCss = res[CUSTOM_CSS_KEY] || '';
+    localStorage.setItem(CUSTOM_CSS_KEY, storedCss);
+    applyUserCustomCss(storedCss);
+  });
+}
 
 const diffEditor = monaco.editor.createDiffEditor(document.getElementById('diff-container'), {
   theme: 'vs-dark',
@@ -1007,6 +1032,25 @@ function centerScrollToLines(origLine, modLine, pullUpExtra = false) {
   }
 
   renderCustomGutterControls();
+
+  // If asymmetric line-wrapping between left/right shifted the active chunk-bar off-center,
+  // nudge scrollTop by the exact pixel delta so the chunk-bar lands at viewport center
+  if (currentDiffIndex >= 0) {
+    const gutterEl = document.querySelector('#diff-container .gutter.monaco-editor');
+    const bar = gutterEl?.querySelector(`.chunk-bar[data-chunk-index="${currentDiffIndex}"]`);
+    if (gutterEl && bar && bar.style.display !== 'none') {
+      const targetCenter = gutterEl.clientHeight * 0.5;
+      const actualBarTop = parseFloat(bar.style.top) || 0;
+      const delta = actualBarTop - targetCenter;
+      if (Math.abs(delta) > 24 && Math.abs(delta) < 160) {
+        const nextTop = Math.max(0, modifiedEditor.getScrollTop() + delta);
+        modifiedEditor.setScrollTop(nextTop);
+        originalEditor.setScrollTop(nextTop);
+        renderCustomGutterControls();
+      }
+    }
+  }
+
   requestAnimationFrame(() => focusCurrentChunkBar());
 }
 
@@ -1619,6 +1663,8 @@ async function deleteRecentEntry(id) {
 }
 
 async function clearAllRecentHistory() {
+  ACTIVE_ENTRY_IDS.a = null;
+  ACTIVE_ENTRY_IDS.b = null;
   localStorage.removeItem(URL_HISTORY_KEY);
   await clearAllFileHandles().catch(() => {});
 }
@@ -1673,6 +1719,9 @@ const FALLBACK_GLOBE_SVG =
 const FILE_ICON_SVG =
   '<svg class="url-recent-file-icon" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z"/></svg>';
 
+const PAIR_ICON_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 2.75C0 1.784.784 1 1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25ZM1.75 2.5a.25.25 0 0 0-.25.25v10.5c0 .138.112.25.25.25h5.5v-11Zm7 0v11h5.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25Z"/></svg>';
+
 function getFaviconUrl(pageUrl) {
   if (typeof chrome === 'undefined' || !chrome.runtime?.id) return '';
   const faviconUrl = new URL(`chrome-extension://${chrome.runtime.id}/_favicon/`);
@@ -1726,6 +1775,23 @@ function loadTextIntoMonaco(model, text, filename = '') {
 
 const SAVED_DISK_TEXT = { a: null, b: null };
 const ACTIVE_GIT_META = { a: null, b: null };
+const ACTIVE_ENTRY_IDS = { a: null, b: null };
+
+function recordSideSource(side, id) {
+  ACTIVE_ENTRY_IDS[side] = id || null;
+  const idA = ACTIVE_ENTRY_IDS.a;
+  const idB = ACTIVE_ENTRY_IDS.b;
+  if (!idA || !idB || idA === idB) return;
+
+  const entries = getRecentEntries();
+  const entryA = entries.find((e) => e.id === idA);
+  const entryB = entries.find((e) => e.id === idB);
+  if (!entryA || !entryB) return;
+
+  entryA.pairedId = idB;
+  entryB.pairedId = idA;
+  localStorage.setItem(URL_HISTORY_KEY, JSON.stringify(entries));
+}
 
 const PROTO = ['https', '//'].join(':');
 
@@ -1916,7 +1982,10 @@ async function loadLocalHandle(handle, meta, model, input) {
     input.dataset.handleId = meta.id;
   }
   loadTextIntoMonaco(model, text, file.name);
-  if (side) resetSaveBaseline(side, text);
+  if (side) {
+    resetSaveBaseline(side, text);
+    recordSideSource(side, meta.id);
+  }
 }
 
 async function saveLocalSide(side) {
@@ -1992,6 +2061,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
 
     if (handleId || url.startsWith('file://')) {
       ACTIVE_GIT_META[side] = null;
+      ACTIVE_ENTRY_IDS[side] = null;
       input.disabled = true;
       loadBtn.disabled = true;
       try {
@@ -2014,6 +2084,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
     delete input.dataset.handleId;
     resetSaveBaseline(side, null);
     ACTIVE_GIT_META[side] = null;
+    ACTIVE_ENTRY_IDS[side] = null;
 
     input.disabled = true;
     loadBtn.disabled = true;
@@ -2030,6 +2101,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
         const { content, sha, canWrite } = await fetchGitFile(gitTarget, token);
         ACTIVE_GIT_META[side] = { target: gitTarget, sha, lastSavedText: content, canWrite };
         saveRecentEntry({ id: url, type: 'url', url });
+        recordSideSource(side, url);
         loadTextIntoMonaco(getTargetModel(), content, gitTarget.path);
         updateSaveIndicator(side);
       } else {
@@ -2037,6 +2109,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = await res.text();
         saveRecentEntry({ id: url, type: 'url', url });
+        recordSideSource(side, url);
         loadTextIntoMonaco(getTargetModel(), text, url);
       }
     } catch (err) {
@@ -2091,6 +2164,43 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
 
       const actions = document.createElement('div');
       actions.className = 'url-recent-actions';
+
+      const pairedEntry = entry.pairedId ? entries.find((item) => item.id === entry.pairedId) : null;
+      if (pairedEntry) {
+        const pairBtn = document.createElement('button');
+        pairBtn.type = 'button';
+        pairBtn.className = 'url-recent-pair-btn';
+        pairBtn.innerHTML = PAIR_ICON_SVG;
+        const pairName = pairedEntry.type === 'file' ? pairedEntry.name : pairedEntry.url;
+        pairBtn.title = `Open pair in both editors (with ${pairName})`;
+
+        pairBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+
+          // Put clicked entry into the current side's input, and its partner into the opposite side
+          const otherSide = side === 'a' ? 'b' : 'a';
+          const otherGroup = document.querySelector(`.url-fetch-group[data-side="${otherSide}"]`);
+          const otherInput = otherGroup?.querySelector('.url-input');
+          const otherLoadBtn = otherGroup?.querySelector('.url-load-btn');
+
+          input.value = isFile ? entry.displayUrl : entry.url;
+          if (isFile) input.dataset.handleId = entry.id;
+          else delete input.dataset.handleId;
+
+          if (otherInput) {
+            const partnerIsFile = pairedEntry.type === 'file';
+            otherInput.value = partnerIsFile ? pairedEntry.displayUrl : pairedEntry.url;
+            if (partnerIsFile) otherInput.dataset.handleId = pairedEntry.id;
+            else delete otherInput.dataset.handleId;
+          }
+
+          fetchUrl(isFile ? entry.id : null);
+          otherLoadBtn?.click();
+        });
+
+        actions.appendChild(pairBtn);
+      }
       const editBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-edit-btn', textContent: '✎', title: 'Edit label' });
       editBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2114,6 +2224,8 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
         document.querySelectorAll('.url-input').forEach((inp) => delete inp.dataset.handleId);
         ACTIVE_GIT_META.a = null;
         ACTIVE_GIT_META.b = null;
+        ACTIVE_ENTRY_IDS.a = null;
+        ACTIVE_ENTRY_IDS.b = null;
         resetSaveBaseline('a', null);
         resetSaveBaseline('b', null);
         renderRecentDropdown();
@@ -2124,9 +2236,9 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
   }
 
   loadBtn.addEventListener('click', () => fetchUrl());
-  input.addEventListener('input', () => { delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; resetSaveBaseline(side, null); });
+  input.addEventListener('input', () => { delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; ACTIVE_ENTRY_IDS[side] = null; resetSaveBaseline(side, null); });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dropdown.classList.add('hidden'); fetchUrl(); } });
-  clearBtn.addEventListener('click', () => { input.value = ''; delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; resetSaveBaseline(side, null); input.focus(); });
+  clearBtn.addEventListener('click', () => { input.value = ''; delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; ACTIVE_ENTRY_IDS[side] = null; resetSaveBaseline(side, null); input.focus(); });
 
   recentBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -2186,9 +2298,12 @@ function dismissPopups(e = null) {
       }
     }
   });
+  if (!e) {
+    document.querySelector('.custom-css-panel #custom-css-cancel')?.click();
+  }
 }
 
-document.addEventListener('mousedown', (e) => dismissPopups(e));
+document.addEventListener('pointerdown', (e) => dismissPopups(e), true);
 
 // Prevent bare gutter clicks from focusing modifiedEditor & jumping cursor to EOF
 ['pointerdown', 'mousedown', 'mouseup', 'click'].forEach((evtName) => {
@@ -2198,6 +2313,8 @@ document.addEventListener('mousedown', (e) => dismissPopups(e));
       const inGutter = e.target.closest?.('.gutter.monaco-editor');
       if (!inGutter) return;
       if (e.target.closest('.chunk-bar')) return;
+
+      if (evtName === 'pointerdown') dismissPopups(e);
 
       e.preventDefault();
       e.stopPropagation();
@@ -2216,21 +2333,178 @@ document.addEventListener('mousedown', (e) => dismissPopups(e));
 
 document.querySelectorAll('.file-open-btn').forEach((btn) => {
   const side = btn.dataset.side;
-  const getTargetModel = () => (side === 'a' ? originalModel : modifiedModel);
-  const input = document.querySelector(`.url-fetch-group[data-side="${side}"] .url-input`);
 
   btn.addEventListener('click', async () => {
     try {
-      const [fileHandle] = await window.showOpenFilePicker({ multiple: false });
-      if (!fileHandle) return;
-      const meta = await resolveFileEntryMeta(fileHandle);
-      await saveFileHandle(meta.id, fileHandle);
-      await loadLocalHandle(fileHandle, meta, getTargetModel(), input);
+      const handles = await window.showOpenFilePicker({ multiple: true });
+      if (!handles || !handles.length) return;
+      const entries = handles.slice(0, 2).map((handle) => ({ handle }));
+      await loadDroppedOrPickedEntries(entries, side);
     } catch (err) {
       if (err.name !== 'AbortError') alert(`Failed to open file: ${err.message}`);
     }
   });
 });
+
+// Drag & Drop 1 or 2 Files Directly into Left ('a') or Right ('b') Editor
+[
+  { side: 'a', editor: originalEditor },
+  { side: 'b', editor: modifiedEditor }
+].forEach(({ side, editor }) => {
+  const domNode = editor.getDomNode();
+  if (!domNode) return;
+
+  let dragDepth = 0;
+  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+
+  domNode.addEventListener(
+    'dragenter',
+    (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth++;
+      domNode.classList.add('file-drop-active');
+    },
+    true
+  );
+
+  domNode.addEventListener(
+    'dragover',
+    (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = 'copy';
+    },
+    true
+  );
+
+  domNode.addEventListener(
+    'dragleave',
+    (e) => {
+      if (!hasFiles(e)) return;
+      e.stopPropagation();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        domNode.classList.remove('file-drop-active');
+      }
+    },
+    true
+  );
+
+  domNode.addEventListener(
+    'drop',
+    async (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth = 0;
+      domNode.classList.remove('file-drop-active');
+
+      const items = Array.from(e.dataTransfer?.items || [])
+        .filter((item) => item.kind === 'file')
+        .slice(0, 2);
+      const fallbackFiles = Array.from(e.dataTransfer?.files || []).slice(0, 2);
+      if (!items.length && !fallbackFiles.length) return;
+
+      try {
+        // Call getAsFileSystemHandle() synchronously on ALL items BEFORE any await
+        // (Chromium clears DataTransferItemList immediately after the first microtask yield)
+        const handlePromises = items.map((item) =>
+          (typeof item.getAsFileSystemHandle === 'function'
+            ? item.getAsFileSystemHandle().catch(() => null)
+            : Promise.resolve(null))
+        );
+        const resolvedHandles = await Promise.all(handlePromises);
+
+        const entries = [];
+        const maxCount = Math.max(resolvedHandles.length, fallbackFiles.length);
+
+        for (let i = 0; i < maxCount; i++) {
+          const handle = resolvedHandles.at(i);
+          const fallbackFile = fallbackFiles.at(i);
+          if (handle && handle.kind === 'file') {
+            entries.push({ handle });
+          } else if (fallbackFile) {
+            entries.push({ file: fallbackFile });
+          }
+        }
+
+        await loadDroppedOrPickedEntries(entries, side);
+      } catch (err) {
+        alert(`Failed to load dropped file: ${err.message}`);
+      }
+    },
+    true
+  );
+});
+
+// Prevent browser from navigating away if a file is dropped on the toolbar or gutter
+['dragover', 'drop'].forEach((evtName) => {
+  window.addEventListener(evtName, (e) => {
+    if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+      e.preventDefault();
+    }
+  });
+});
+
+async function loadDroppedOrPickedEntries(entries, primarySide) {
+  const limited = entries.slice(0, 2);
+  if (!limited.length) return;
+
+  const assignments =
+    limited.length === 1
+      ? [{ side: primarySide, entry: limited.at(0) }]
+      : [
+        { side: 'a', entry: limited.at(0) },
+        { side: 'b', entry: limited.at(1) }
+      ];
+
+  const isBatch = assignments.length === 2;
+  if (isBatch) {
+    history.isRestoring = true;
+  }
+
+  try {
+    for (const { side, entry } of assignments) {
+      if (!entry) continue;
+      const model = side === 'a' ? originalModel : modifiedModel;
+      const input = document.querySelector(`.url-fetch-group[data-side="${side}"] .url-input`);
+      ACTIVE_GIT_META[side] = null;
+      ACTIVE_ENTRY_IDS[side] = null;
+
+      if (entry.handle) {
+        const meta = await resolveFileEntryMeta(entry.handle);
+        await saveFileHandle(meta.id, entry.handle);
+        await loadLocalHandle(entry.handle, meta, model, input);
+      } else if (entry.file) {
+        const text = await entry.file.text();
+        if (input) {
+          delete input.dataset.handleId;
+          input.value = `file:///${encodeURI(entry.file.name)}`;
+        }
+        resetSaveBaseline(side, null);
+        loadTextIntoMonaco(model, text, entry.file.name);
+      }
+    }
+  } finally {
+    if (isBatch) {
+      history.isRestoring = false;
+    }
+  }
+
+  if (isBatch) {
+    history.commit('bulk', { origLine: 1, modLine: 1, origEmpty: false });
+    pendingFirstDiffJump = true;
+    requestAnimationFrame(() => {
+      if (getChanges().length > 0) {
+        pendingFirstDiffJump = false;
+        goToIndex(0);
+      }
+    });
+  }
+}
 
 // ============================================================================
 // 9. Toolbar Icon & Favicon Color Customizer (Inline Dropdown Item)
@@ -2655,4 +2929,243 @@ function updateMarkers() {
   });
 
   dropdownMenu.appendChild(menuBtn);
+})();
+
+// ============================================================================
+// 11. Header/Gutter Texture Toggle & Custom User CSS Editor
+// ============================================================================
+(function initAppearanceTweaksMenu() {
+  const dropdownMenu = document.querySelector('#dropdown .dropdown-items');
+  if (!dropdownMenu) return;
+
+  // 1. Texture Toggle Item
+  const textureBtn = document.createElement('div');
+  textureBtn.className = 'theme-submenu-toggle';
+  textureBtn.setAttribute('role', 'button');
+  textureBtn.setAttribute('tabindex', '0');
+
+  const renderTextureItem = () => {
+    textureBtn.innerHTML = `
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25ZM4 4h2v2H4V4Zm4 0h2v2H8V4Zm4 0h2v2h-2V4ZM2 6h2v2H2V6Zm4 0h2v2H6V6Zm4 0h2v2h-2V6ZM4 8h2v2H4V8Zm4 0h2v2H8V8Zm4 0h2v2h-2V8ZM2 10h2v2H2v-2Zm4 0h2v2H6v-2Zm4 0h2v2h-2v-2Z"/>
+      </svg>
+      <span>${isTextureEnabled ? 'Disable texture' : 'Enable texture'}</span>
+    `;
+  };
+
+  // Allow native browser context menu (for DevTools "Inspect") inside editors while Custom CSS panel is open
+  window.addEventListener(
+    'contextmenu',
+    (e) => {
+      if (!document.querySelector('.custom-css-panel')) return;
+      if (e.target.closest?.('#diff-container')) {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      }
+    },
+    true
+  );
+
+  textureBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    isTextureEnabled = !isTextureEnabled;
+    localStorage.setItem(TEXTURE_STORAGE_KEY, String(isTextureEnabled));
+    document.documentElement.classList.toggle('no-texture', !isTextureEnabled);
+    renderTextureItem();
+  });
+
+  renderTextureItem();
+
+  // 2. Custom User CSS Modal Item
+  const cssBtn = document.createElement('div');
+  cssBtn.className = 'theme-submenu-toggle';
+  cssBtn.setAttribute('role', 'button');
+  cssBtn.setAttribute('tabindex', '0');
+
+  cssBtn.innerHTML = `
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M4.72 3.22a.75.75 0 0 1 1.06 1.06L2.06 8l3.72 3.72a.75.75 0 1 1-1.06 1.06L.47 8.53a.75.75 0 0 1 0-1.06l4.25-4.25Zm6.56 0a.75.75 0 1 0-1.06 1.06L13.94 8l-3.72 3.72a.75.75 0 1 0 1.06 1.06l4.25-4.25a.75.75 0 0 0 0-1.06l-4.25-4.25Z"/>
+    </svg>
+    <span>Custom CSS</span>
+  `;
+
+  cssBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.querySelector('#dropdown')?.classList.remove('menu-open');
+
+    const existing = document.querySelector('.custom-css-panel');
+    if (existing) {
+      existing.querySelector('.custom-css-textarea')?.focus();
+      return;
+    }
+
+    const initialCss = localStorage.getItem(CUSTOM_CSS_KEY) || '';
+    const panel = document.createElement('div');
+    panel.className = 'custom-css-panel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'Custom User CSS');
+
+    panel.innerHTML = `
+      <div class="custom-css-header" title="Drag to move">
+        <h3>Custom User CSS</h3>
+        <span style="font-size:11px;color:var(--text-muted);">Live preview • Drag or resize</span>
+      </div>
+      <div class="custom-css-body">
+        <details class="custom-css-hints">
+          <summary>Selectors &amp; CSS variables reference</summary>
+          <div class="custom-css-hints-grid">
+            <code>#toolbar</code><span>Top header bar</span>
+            <code>.gutter.monaco-editor</code><span>Center diff gutter</span>
+            <code>.chunk-bar</code><span>Merge &amp; nav arrow buttons</span>
+            <code>.url-input</code><span>Left/right URL &amp; file inputs</span>
+            <code>.diff-marker</code><span>Scrollbar diff indicator ticks</span>
+            <code>--vscode-editor-background</code><span>Active editor background color</span>
+            <code>html[data-color-scheme="dark"]</code><span>Dark / light theme targeting</span>
+          </div>
+        </details>
+        <textarea class="custom-css-textarea" spellcheck="false" placeholder="/* Example: */\n#toolbar { background-color: #111; }\n.chunk-bar { opacity: 0.9; }"></textarea>
+        <div class="git-dialog-actions" style="justify-content:space-between;margin-top:10px;padding-top:10px;">
+          <button type="button" class="git-dialog-btn-muted" id="custom-css-clear">Clear</button>
+          <div style="display:flex;gap:6px;">
+            <button type="button" id="custom-css-cancel">Cancel</button>
+            <button type="button" class="git-dialog-btn-primary" id="custom-css-save">Save</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const header = panel.querySelector('.custom-css-header');
+    const textarea = panel.querySelector('.custom-css-textarea');
+    textarea.value = initialCss;
+
+    // Drag-to-move by header bar
+    let dragOffsetX = 0;
+    let dragOffsetY = 0;
+    let isDragging = false;
+
+    header.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      isDragging = true;
+      const rect = panel.getBoundingClientRect();
+      panel.style.inset = 'auto';
+      panel.style.margin = '0';
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+      dragOffsetX = ev.clientX - rect.left;
+      dragOffsetY = ev.clientY - rect.top;
+      header.setPointerCapture(ev.pointerId);
+    });
+
+    header.addEventListener('pointermove', (ev) => {
+      if (!isDragging) return;
+      const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
+      const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
+      panel.style.left = `${Math.min(maxLeft, Math.max(0, ev.clientX - dragOffsetX))}px`;
+      panel.style.top = `${Math.min(maxTop, Math.max(0, ev.clientY - dragOffsetY))}px`;
+    });
+
+    const endDrag = (ev) => {
+      if (!isDragging) return;
+      isDragging = false;
+      if (header.hasPointerCapture(ev.pointerId)) {
+        header.releasePointerCapture(ev.pointerId);
+      }
+    };
+    header.addEventListener('pointerup', endDrag);
+    header.addEventListener('pointercancel', endDrag);
+
+    // Live preview as you type
+    textarea.addEventListener('click', () => {
+      textarea.classList.add('init');
+    }, { once: true });
+
+    textarea.addEventListener('input', () => {
+      applyUserCustomCss(textarea.value);
+    });
+
+    // Support Tab indentation
+    textarea.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Tab') {
+        ev.preventDefault();
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        textarea.setRangeText('  ', start, end, 'end');
+        applyUserCustomCss(textarea.value);
+      }
+    });
+
+    const revertAndClose = () => {
+      applyUserCustomCss(initialCss);
+      panel.remove();
+    };
+
+    panel.querySelector('#custom-css-cancel').addEventListener('click', revertAndClose);
+
+    panel.querySelector('#custom-css-clear').addEventListener('click', () => {
+      textarea.value = '';
+      applyUserCustomCss('');
+      textarea.focus();
+    });
+
+    panel.querySelector('#custom-css-save').addEventListener('click', async () => {
+      const nextCss = textarea.value;
+      localStorage.setItem(CUSTOM_CSS_KEY, nextCss);
+      applyUserCustomCss(nextCss);
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        await chrome.storage.local.set({ [CUSTOM_CSS_KEY]: nextCss });
+      }
+      panel.remove();
+    });
+
+    document.body.appendChild(panel);
+    textarea.focus();
+  });
+
+  dropdownMenu.append(textureBtn, cssBtn);
+})();
+
+// ============================================================================
+// 12. Context Menu Launch Payload Loader (Direct & Paired Items)
+// ============================================================================
+(async function consumeContextMenuLaunch() {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+
+  const LAUNCH_KEY = 'gooddiffPendingLaunch';
+  const res = await chrome.storage.local.get(LAUNCH_KEY);
+  const payload = res[LAUNCH_KEY];
+  if (!payload) return;
+
+  await chrome.storage.local.remove(LAUNCH_KEY);
+
+  const loadSideItem = (side, item) => {
+    if (!item) return;
+    const group = document.querySelector(`.url-fetch-group[data-side="${side}"]`);
+    const input = group?.querySelector('.url-input');
+    const loadBtn = group?.querySelector('.url-load-btn');
+    const model = side === 'a' ? originalModel : modifiedModel;
+
+    if (item.type === 'url') {
+      if (input) {
+        delete input.dataset.handleId;
+        input.value = item.value;
+      }
+      loadBtn?.click();
+    } else if (item.type === 'text') {
+      ACTIVE_GIT_META[side] = null;
+      ACTIVE_ENTRY_IDS[side] = null;
+      if (input) {
+        delete input.dataset.handleId;
+        input.value = '';
+      }
+      resetSaveBaseline(side, null);
+      loadTextIntoMonaco(model, item.value);
+    }
+  };
+
+  loadSideItem('a', payload.left);
+
+  if (payload.right) {
+    loadSideItem('b', payload.right);
+    pendingFirstDiffJump = true;
+  }
 })();
