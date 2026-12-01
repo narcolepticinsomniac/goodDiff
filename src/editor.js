@@ -56,9 +56,6 @@ let isWordWrap = localStorage.getItem(WRAP_STORAGE_KEY) !== 'false';
 const TEXTURE_STORAGE_KEY = 'monaco-diff-texture';
 const CUSTOM_CSS_KEY = 'monaco-diff-custom-css';
 
-let isTextureEnabled = localStorage.getItem(TEXTURE_STORAGE_KEY) !== 'false';
-document.documentElement.classList.toggle('no-texture', !isTextureEnabled);
-
 function applyUserCustomCss(cssText) {
   let styleEl = document.getElementById('user-custom-css');
   if (!styleEl) {
@@ -183,6 +180,25 @@ function applyMinimalModelUpdate(editor, model, nextText) {
       text: replacementLines.join('\n')
     }
   ]);
+}
+
+function forceCenterLinesForUndo(origLine, modLine, pullUpExtra = false) {
+  keepChunkBarFocused = true;
+  const extraOffset = pullUpExtra ? 24 : 0;
+
+  if (modLine) {
+    const modCenter = modifiedEditor.getLayoutInfo().height * 0.5;
+    const modTop = modifiedEditor.getTopForLineNumber(Number(modLine));
+    modifiedEditor.setScrollTop(Math.max(0, modTop - modCenter + extraOffset));
+  }
+  if (origLine) {
+    const origCenter = originalEditor.getLayoutInfo().height * 0.5;
+    const origTop = originalEditor.getTopForLineNumber(Number(origLine));
+    originalEditor.setScrollTop(Math.max(0, origTop - origCenter + extraOffset));
+  }
+
+  renderCustomGutterControls();
+  requestAnimationFrame(() => focusCurrentChunkBar());
 }
 
 class CrossPanelHistory {
@@ -319,14 +335,29 @@ class CrossPanelHistory {
       // Standard Undo: immediately center-scroll to action anchor, wait 500ms, then execute
       const anchor = currentEntry.anchor || targetEntry.anchor;
       if (anchor) {
-        centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+        forceCenterLinesForUndo(anchor.origLine, anchor.modLine, anchor.origEmpty);
       }
 
       this.actionTimer = setTimeout(() => {
         this.applySnapshot(targetEntry, {
           onApplied: () => {
             if (anchor) {
-              centerScrollToLines(anchor.origLine, anchor.modLine, anchor.origEmpty);
+              const changes = getChanges();
+              if (changes.length > 0) {
+                let bestIdx = 0;
+                let bestDist = Infinity;
+                changes.forEach((c, idx) => {
+                  const m = extractChunkMeta(c);
+                  const dist = Math.abs(m.modTargetLine - anchor.modLine);
+                  if (dist < bestDist) {
+                    bestDist = dist;
+                    bestIdx = idx;
+                  }
+                });
+                currentDiffIndex = bestIdx;
+                updateCounterUI();
+              }
+              forceCenterLinesForUndo(anchor.origLine, anchor.modLine, anchor.origEmpty);
             } else if (getChanges().length > 0) {
               goToIndex(0);
             }
@@ -2282,6 +2313,10 @@ function dismissPopups(e = null) {
   const menuOpen = document.querySelector('.menu-open');
   if (menuOpen && (!target || !target.closest('#dropdown'))) {
     menuOpen.classList.remove('menu-open');
+    setTimeout(() => {
+      menuOpen.querySelectorAll('.theme-submenu-list').forEach((el) => el.classList.add('hidden'));
+      menuOpen.querySelectorAll('.theme-submenu-toggle').forEach((el) => el.setAttribute('aria-expanded', 'false'));
+    }, 200);
   }
 
   if (
@@ -2312,6 +2347,7 @@ function dismissPopups(e = null) {
   });
   if (!e) {
     document.querySelector('.custom-css-panel #custom-css-cancel')?.click();
+    document.activeElement?.blur();
   }
 }
 
@@ -2786,6 +2822,16 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
   toggleBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     const isOpening = submenuList.classList.contains('hidden');
+
+    if (isOpening) {
+      dropdownMenu.querySelectorAll('.theme-submenu-list').forEach((list) => {
+        if (list !== submenuList) list.classList.add('hidden');
+      });
+      dropdownMenu.querySelectorAll('.theme-submenu-toggle[aria-expanded="true"]').forEach((btn) => {
+        if (btn !== toggleBtn) btn.setAttribute('aria-expanded', 'false');
+      });
+    }
+
     submenuList.classList.toggle('hidden', !isOpening);
     toggleBtn.setAttribute('aria-expanded', String(isOpening));
 
@@ -2860,157 +2906,115 @@ function updateMarkers() {
   });
 }
 
-(function initGitSettingsMenuItem() {
-  const dropdownMenu = document.querySelector('#dropdown .dropdown-items');
-  if (!dropdownMenu) return;
-
-  const menuBtn = document.createElement('div');
-  menuBtn.className = 'theme-submenu-toggle';
-  menuBtn.setAttribute('role', 'button');
-  menuBtn.setAttribute('tabindex', '0');
-
-  menuBtn.innerHTML = `
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/>
-    </svg>
-    <span>Git tokens &amp; rules</span>
-  `;
-
-  menuBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    document.querySelector('#dropdown')?.classList.remove('menu-open');
-
-    const dialog = document.createElement('dialog');
-    dialog.className = 'git-dialog';
-
-    const render = () => {
-      const tokenKeys = Object.keys(gitSettings.tokens);
-      const formatTokenLabel = (key) => {
-        const owner = gitSettings.tokenOwners[key];
-        if (!key.includes('/') && owner) return `${key}/${owner}`;
-        return key;
-      };
-      dialog.innerHTML = `
-        <h3>Git Tokens &amp; Ignore Rules</h3>
-        <div class="git-rules-section">
-          <strong>Saved Tokens:</strong>
-          <div id="git-chips-tokens"></div>
-        </div>
-        <div class="git-rules-section">
-          <strong>Ignored Providers:</strong>
-          <div id="git-chips-hosts"></div>
-        </div>
-        <div class="git-rules-section">
-          <strong>Ignored Repositories:</strong>
-          <div id="git-chips-repos"></div>
-        </div>
-        <div class="git-dialog-actions" style="justify-content:flex-end;">
-          <button type="button" class="git-dialog-btn-primary" id="git-rules-close">Done</button>
-        </div>
-      `;
-
-      const fillChips = (selector, items, type, labelFn = (v) => v) => {
-        const container = dialog.querySelector(selector);
-        if (!items.length) {
-          const empty = document.createElement('span');
-          empty.style.cssText = 'color:var(--text-muted);font-size:11px;';
-          empty.textContent = 'None';
-          container.appendChild(empty);
-          return;
-        }
-        items.forEach((v) => {
-          const chip = document.createElement('span');
-          chip.className = 'git-rule-chip';
-          chip.append(document.createTextNode(`${labelFn(v)} `));
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.dataset.type = type;
-          btn.dataset.val = v;
-          btn.textContent = '×';
-          chip.appendChild(btn);
-          container.appendChild(chip);
-        });
-      };
-
-      fillChips('#git-chips-tokens', tokenKeys, 'token', formatTokenLabel);
-      fillChips('#git-chips-hosts', gitSettings.ignoredHosts, 'host');
-      fillChips('#git-chips-repos', gitSettings.ignoredRepos, 'repo');
-
-      dialog.querySelectorAll('.git-rule-chip button').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const { type, val } = btn.dataset;
-          if (type === 'token') {
-            delete gitSettings.tokens[val];
-            delete gitSettings.tokenOwners[val];
-            delete gitSettings.onlyOwnRepos[val];
-          } else if (type === 'host') {
-            gitSettings.ignoredHosts = gitSettings.ignoredHosts.filter((h) => h !== val);
-          } else if (type === 'repo') {
-            gitSettings.ignoredRepos = gitSettings.ignoredRepos.filter((r) => r !== val);
-          }
-          await persistGitSettings();
-          render();
-        });
-      });
-
-      dialog.querySelector('#git-rules-close').addEventListener('click', () => {
-        dialog.close();
-        dialog.remove();
-      });
-    };
-
-    render();
-    document.body.appendChild(dialog);
-    dialog.showModal();
-  });
-
-  dropdownMenu.appendChild(menuBtn);
-})();
-
 // ============================================================================
 // 11. Header/Gutter Texture Toggle & Custom User CSS Editor
 // ============================================================================
+
+const TEXTURE_PRESETS = [
+  { id: 'none', name: 'Disable texture' },
+  { id: 'texture-gun-metal', name: 'Gun metal (Default)' },
+  { id: 'texture-micro-carbon', name: 'Micro carbon' },
+  { id: 'texture-dots', name: 'Dots' },
+  { id: 'texture-wide-dots', name: 'Wide dots' },
+  { id: 'texture-stacked-circles', name: 'Stacked circles' },
+  { id: 'texture-twill', name: 'Twill' },
+  { id: 'texture-cross-stripes', name: 'Cross stripes' },
+  { id: 'texture-circles', name: 'Circles' },
+  { id: 'texture-tiny-bubbles', name: 'Tiny bubbles' },
+  { id: 'texture-triple-dash', name: 'Triple dash' }
+];
+
+const TEXTURE_CLASS_IDS = TEXTURE_PRESETS
+  .map((t) => t.id)
+  .filter((id) => id !== 'none');
+
+function applyTexturePreset(presetId) {
+  let normalized = presetId;
+  if (normalized === 'false') normalized = 'none';
+  if (!normalized) normalized = 'texture-gun-metal';
+
+  document.documentElement.classList.remove(...TEXTURE_CLASS_IDS);
+  if (normalized !== 'none') {
+    document.documentElement.classList.add(normalized);
+  }
+
+  localStorage.setItem(TEXTURE_STORAGE_KEY, normalized);
+  return normalized;
+}
+
+let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KEY));
+
 (function initAppearanceTweaksMenu() {
   const dropdownMenu = document.querySelector('#dropdown .dropdown-items');
   if (!dropdownMenu) return;
 
-  // 1. Texture Toggle Item
-  const textureBtn = document.createElement('div');
-  textureBtn.className = 'theme-submenu-toggle';
-  textureBtn.setAttribute('role', 'button');
-  textureBtn.setAttribute('tabindex', '0');
+  // 1. CSS Texture Accordion Submenu
+  const textureToggleBtn = document.createElement('div');
+  textureToggleBtn.className = 'theme-submenu-toggle';
+  textureToggleBtn.setAttribute('role', 'button');
+  textureToggleBtn.setAttribute('tabindex', '0');
+  textureToggleBtn.setAttribute('aria-expanded', 'false');
 
-  const renderTextureItem = () => {
-    textureBtn.innerHTML = `
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-        <path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25ZM4 4h2v2H4V4Zm4 0h2v2H8V4Zm4 0h2v2h-2V4ZM2 6h2v2H2V6Zm4 0h2v2H6V6Zm4 0h2v2h-2V6ZM4 8h2v2H4V8Zm4 0h2v2H8V8Zm4 0h2v2h-2V8ZM2 10h2v2H2v-2Zm4 0h2v2H6v-2Zm4 0h2v2h-2v-2Z"/>
-      </svg>
-      <span>${isTextureEnabled ? 'Disable texture' : 'Enable texture'}</span>
-    `;
-  };
+  textureToggleBtn.innerHTML = `
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.784.784 1 1.75 1ZM1.5 2.75v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25H1.75a.25.25 0 0 0-.25.25ZM4 4h2v2H4V4Zm4 0h2v2H8V4Zm4 0h2v2h-2V4ZM2 6h2v2H2V6Zm4 0h2v2H6V6Zm4 0h2v2h-2V6ZM4 8h2v2H4V8Zm4 0h2v2H8V8Zm4 0h2v2h-2V8ZM2 10h2v2H2v-2Zm4 0h2v2H6v-2Zm4 0h2v2h-2v-2Z"/>
+    </svg>
+    <span>CSS Texture</span>
+    <span class="theme-submenu-chevron">▼</span>
+  `;
 
-  // Allow native browser context menu (for DevTools "Inspect") inside editors while Custom CSS panel is open
-  window.addEventListener(
-    'contextmenu',
-    (e) => {
-      if (!document.querySelector('.custom-css-panel')) return;
-      if (e.target.closest?.('#diff-container')) {
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-      }
-    },
-    true
-  );
+  const textureSubmenuList = document.createElement('div');
+  textureSubmenuList.className = 'theme-submenu-list hidden';
 
-  textureBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    isTextureEnabled = !isTextureEnabled;
-    localStorage.setItem(TEXTURE_STORAGE_KEY, String(isTextureEnabled));
-    document.documentElement.classList.toggle('no-texture', !isTextureEnabled);
-    renderTextureItem();
+  function selectTexture(presetId) {
+    activeTextureId = applyTexturePreset(presetId);
+    textureSubmenuList.querySelectorAll('.theme-submenu-option').forEach((opt) => {
+      const isSelected = opt.dataset.textureId === activeTextureId;
+      opt.classList.toggle('active', isSelected);
+      opt.querySelector('.theme-check').textContent = isSelected ? '✓' : '';
+    });
+  }
+
+  TEXTURE_PRESETS.forEach((preset) => {
+    const opt = document.createElement('div');
+    opt.className = `theme-submenu-option ${preset.id === activeTextureId ? 'active' : ''}`;
+    opt.dataset.textureId = preset.id;
+
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = preset.name;
+
+    const checkSpan = document.createElement('span');
+    checkSpan.className = 'theme-check';
+    checkSpan.textContent = preset.id === activeTextureId ? '✓' : '';
+
+    opt.append(nameSpan, checkSpan);
+    opt.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectTexture(preset.id);
+    });
+    textureSubmenuList.appendChild(opt);
   });
 
-  renderTextureItem();
+  textureToggleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpening = textureSubmenuList.classList.contains('hidden');
+
+    if (isOpening) {
+      dropdownMenu.querySelectorAll('.theme-submenu-list').forEach((list) => {
+        if (list !== textureSubmenuList) list.classList.add('hidden');
+      });
+      dropdownMenu.querySelectorAll('.theme-submenu-toggle[aria-expanded="true"]').forEach((btn) => {
+        if (btn !== textureToggleBtn) btn.setAttribute('aria-expanded', 'false');
+      });
+    }
+
+    textureSubmenuList.classList.toggle('hidden', !isOpening);
+    textureToggleBtn.setAttribute('aria-expanded', String(isOpening));
+
+    if (isOpening) {
+      textureSubmenuList.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+    }
+  });
 
   // 2. Custom User CSS Modal Item
   const cssBtn = document.createElement('div');
@@ -3024,6 +3028,19 @@ function updateMarkers() {
     </svg>
     <span>Custom CSS</span>
   `;
+
+  // Allow native browser context menu (for DevTools "Inspect") inside editors while Custom CSS panel is open
+  window.addEventListener(
+    'contextmenu',
+    (e) => {
+      if (!document.querySelector('.custom-css-panel')) return;
+      if (e.target.closest?.('#diff-container')) {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      }
+    },
+    true
+  );
 
   cssBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3157,7 +3174,114 @@ function updateMarkers() {
     textarea.focus();
   });
 
-  dropdownMenu.append(textureBtn, cssBtn);
+  dropdownMenu.append(textureToggleBtn, textureSubmenuList, cssBtn);
+})();
+
+(function initGitSettingsMenuItem() {
+  const dropdownMenu = document.querySelector('#dropdown .dropdown-items');
+  if (!dropdownMenu) return;
+
+  const menuBtn = document.createElement('div');
+  menuBtn.className = 'theme-submenu-toggle';
+  menuBtn.setAttribute('role', 'button');
+  menuBtn.setAttribute('tabindex', '0');
+
+  menuBtn.innerHTML = `
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/>
+    </svg>
+    <span>Git tokens &amp; rules</span>
+  `;
+
+  menuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    document.querySelector('#dropdown')?.classList.remove('menu-open');
+
+    const dialog = document.createElement('dialog');
+    dialog.className = 'git-dialog';
+
+    const render = () => {
+      const tokenKeys = Object.keys(gitSettings.tokens);
+      const formatTokenLabel = (key) => {
+        const owner = gitSettings.tokenOwners[key];
+        if (!key.includes('/') && owner) return `${key}/${owner}`;
+        return key;
+      };
+      dialog.innerHTML = `
+        <h3>Git Tokens &amp; Ignore Rules</h3>
+        <div class="git-rules-section">
+          <strong>Saved Tokens:</strong>
+          <div id="git-chips-tokens"></div>
+        </div>
+        <div class="git-rules-section">
+          <strong>Ignored Providers:</strong>
+          <div id="git-chips-hosts"></div>
+        </div>
+        <div class="git-rules-section">
+          <strong>Ignored Repositories:</strong>
+          <div id="git-chips-repos"></div>
+        </div>
+        <div class="git-dialog-actions" style="justify-content:flex-end;">
+          <button type="button" class="git-dialog-btn-primary" id="git-rules-close">Done</button>
+        </div>
+      `;
+
+      const fillChips = (selector, items, type, labelFn = (v) => v) => {
+        const container = dialog.querySelector(selector);
+        if (!items.length) {
+          const empty = document.createElement('span');
+          empty.style.cssText = 'color:var(--text-muted);font-size:11px;';
+          empty.textContent = 'None';
+          container.appendChild(empty);
+          return;
+        }
+        items.forEach((v) => {
+          const chip = document.createElement('span');
+          chip.className = 'git-rule-chip';
+          chip.append(document.createTextNode(`${labelFn(v)} `));
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.type = type;
+          btn.dataset.val = v;
+          btn.textContent = '×';
+          chip.appendChild(btn);
+          container.appendChild(chip);
+        });
+      };
+
+      fillChips('#git-chips-tokens', tokenKeys, 'token', formatTokenLabel);
+      fillChips('#git-chips-hosts', gitSettings.ignoredHosts, 'host');
+      fillChips('#git-chips-repos', gitSettings.ignoredRepos, 'repo');
+
+      dialog.querySelectorAll('.git-rule-chip button').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const { type, val } = btn.dataset;
+          if (type === 'token') {
+            delete gitSettings.tokens[val];
+            delete gitSettings.tokenOwners[val];
+            delete gitSettings.onlyOwnRepos[val];
+          } else if (type === 'host') {
+            gitSettings.ignoredHosts = gitSettings.ignoredHosts.filter((h) => h !== val);
+          } else if (type === 'repo') {
+            gitSettings.ignoredRepos = gitSettings.ignoredRepos.filter((r) => r !== val);
+          }
+          await persistGitSettings();
+          render();
+        });
+      });
+
+      dialog.querySelector('#git-rules-close').addEventListener('click', () => {
+        dialog.close();
+        dialog.remove();
+      });
+    };
+
+    render();
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  });
+
+  dropdownMenu.appendChild(menuBtn);
 })();
 
 // ============================================================================

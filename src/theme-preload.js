@@ -2,6 +2,10 @@ try {
   if (localStorage.getItem('monaco-diff-texture') === 'false') {
     document.documentElement.classList.add('no-texture');
   }
+  const savedTexture = localStorage.getItem('monaco-diff-texture') ?? 'texture-gun-metal';
+  if (savedTexture && savedTexture !== 'none' && savedTexture !== 'false') {
+    document.documentElement.classList.add(savedTexture);
+  }
   const savedUserCss = localStorage.getItem('monaco-diff-custom-css');
   if (savedUserCss) {
     const styleEl = document.createElement('style');
