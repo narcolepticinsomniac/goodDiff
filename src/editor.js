@@ -30,9 +30,9 @@ const commonLanguages = [
 ];
 
 const langSelect = document.getElementById('langSelect');
-const registeredLangs = new Set(monaco.languages.getLanguages().map((l) => l.id));
+const registeredLangs = new Set(monaco.languages.getLanguages().map(l => l.id));
 
-commonLanguages.forEach((lang) => {
+commonLanguages.forEach(lang => {
   if (registeredLangs.has(lang)) {
     const opt = document.createElement('option');
     opt.value = lang;
@@ -45,6 +45,10 @@ langSelect.value = 'plaintext';
 
 window.addEventListener('pageshow', () => {
   setBothLanguages('plaintext');
+
+  document.querySelectorAll('.url-input').forEach(inp => {
+    inp.value = '';
+  });
 });
 
 // 3. Create Blank Models & Two-Way Editable Diff Editor
@@ -69,7 +73,7 @@ function applyUserCustomCss(cssText) {
 // Synchronous restore from localStorage cache for 0ms paint, then sync from chrome.storage.local
 applyUserCustomCss(localStorage.getItem(CUSTOM_CSS_KEY) || '');
 if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-  chrome.storage.local.get({ [CUSTOM_CSS_KEY]: '' }, (res) => {
+  chrome.storage.local.get({ [CUSTOM_CSS_KEY]: '' }, res => {
     const storedCss = res[CUSTOM_CSS_KEY] || '';
     localStorage.setItem(CUSTOM_CSS_KEY, storedCss);
     applyUserCustomCss(storedCss);
@@ -521,11 +525,11 @@ requestAnimationFrame(() => {
 });
 
 function handleBulkInsertion(side, event) {
-  if (history.isRestoring || event.isUndoing || event.isRedoing) return;
+  if (history.isRestoring || isMerging || event.isUndoing || event.isRedoing) return;
 
   let addedLines = 0;
   let addedChars = 0;
-  event.changes.forEach((c) => {
+  event.changes.forEach(c => {
     addedLines += c.text.split(/\r\n|\r|\n/).length;
     addedChars += c.text.length;
   });
@@ -566,8 +570,8 @@ function handleBulkInsertion(side, event) {
   }
 }
 
-originalModel.onDidChangeContent((e) => handleBulkInsertion('original', e));
-modifiedModel.onDidChangeContent((e) => handleBulkInsertion('modified', e));
+originalModel.onDidChangeContent(e => handleBulkInsertion('original', e));
+modifiedModel.onDidChangeContent(e => handleBulkInsertion('modified', e));
 
 // Extension-to-Monaco-ID mapping for local files and URLs
 const EXT_TO_LANG = {
@@ -691,7 +695,7 @@ function setBothLanguages(lang) {
 // Call once after populating #langSelect on startup
 resizeLangBadge();
 
-[originalEditor, modifiedEditor].forEach((ed) => {
+[originalEditor, modifiedEditor].forEach(ed => {
   ed.onDidPaste(() => {
     if (langSelect.value !== 'plaintext') return;
     const detected = detectLanguageFromText(ed.getModel().getValue());
@@ -700,7 +704,7 @@ resizeLangBadge();
 });
 
 function openGitAuthModal(target) {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const info = PROVIDER_DOCS[target.provider] || PROVIDER_DOCS.github;
     const settingsUrl = info.url || `${target.webOrigin}/user/settings/applications`;
     const repoKey = getRepoKey(target);
@@ -742,7 +746,7 @@ function openGitAuthModal(target) {
     dialog.querySelector('#git-ignore-host').textContent = `Ignore ${target.host}`;
 
     document.body.appendChild(dialog);
-    const cleanup = (result) => { dialog.close(); dialog.remove(); resolve(result); };
+    const cleanup = result => { dialog.close(); dialog.remove(); resolve(result); };
 
     dialog.querySelector('#git-cancel-btn').addEventListener('click', () => cleanup(false));
     dialog.addEventListener('cancel', () => cleanup(false));
@@ -854,7 +858,7 @@ function updateCounterUI() {
     diffCounterEl.textContent = `${displayIdx} / ${changes.length}`;
   }
 
-  document.querySelectorAll('.diff-marker').forEach((m) => {
+  document.querySelectorAll('.diff-marker').forEach(m => {
     m.classList.toggle('active', Number(m.dataset.chunkIndex) === currentDiffIndex);
   });
 }
@@ -915,13 +919,13 @@ function renderCustomGutterControls() {
   const total = changes.length;
 
   const existingBars = new Map();
-  gutterEl.querySelectorAll('.chunk-bar').forEach((bar) => {
+  gutterEl.querySelectorAll('.chunk-bar').forEach(bar => {
     const idx = Number(bar.getAttribute('data-chunk-index'));
     if (!Number.isNaN(idx)) existingBars.set(idx, bar);
   });
 
   if (!total) {
-    existingBars.forEach((bar) => bar.remove());
+    existingBars.forEach(bar => bar.remove());
     return;
   }
 
@@ -970,7 +974,7 @@ function renderCustomGutterControls() {
       'data-next-empty-side': next.emptySide,
     };
 
-    const applyData = (el) => {
+    const applyData = el => {
       if (!el) return;
       Object.entries(sharedData).forEach(([k, v]) => el.setAttribute(k, v));
     };
@@ -1045,7 +1049,7 @@ function renderCustomGutterControls() {
 
 let keepChunkBarFocused = false;
 
-[originalEditor, modifiedEditor].forEach((ed) => {
+[originalEditor, modifiedEditor].forEach(ed => {
   ed.onDidFocusEditorWidget(() => { keepChunkBarFocused = false; });
   ed.onDidFocusEditorText(() => { keepChunkBarFocused = false; });
 });
@@ -1126,7 +1130,7 @@ function refocusChunkBarFromViewport() {
   let bestIdx = -1;
   let bestDist = Infinity;
 
-  gutterEl.querySelectorAll('.chunk-bar').forEach((bar) => {
+  gutterEl.querySelectorAll('.chunk-bar').forEach(bar => {
     if (bar.style.display === 'none') return;
     const rect = bar.getBoundingClientRect();
     const isInsideViewport = rect.bottom > gutterRect.top && rect.top < gutterRect.bottom;
@@ -1147,7 +1151,7 @@ function refocusChunkBarFromViewport() {
 
   // 2. Fallback: find the next diff below the current viewport
   const viewportBottom = modifiedEditor.getScrollTop() + gutterEl.clientHeight;
-  const nextBelowIdx = changes.findIndex((change) => {
+  const nextBelowIdx = changes.findIndex(change => {
     const meta = extractChunkMeta(change);
     return modifiedEditor.getTopForLineNumber(meta.modTargetLine) >= viewportBottom;
   });
@@ -1162,7 +1166,7 @@ function refocusChunkBarFromViewport() {
   return true;
 }
 
-window.addEventListener('keydown', (e) => {
+window.addEventListener('keydown', e => {
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
 
   if (e.key === 'Escape') {
@@ -1184,7 +1188,7 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-window.addEventListener('keyup', (e) => {
+window.addEventListener('keyup', e => {
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
 
   const btnSelector = ARROW_TO_BTN[e.key];
@@ -1206,7 +1210,7 @@ window.addEventListener('keyup', (e) => {
 });
 
 // Event Delegation for Custom Gutter Controls & Marker Rail
-document.getElementById('diff-container').addEventListener('click', (e) => {
+document.getElementById('diff-container').addEventListener('click', e => {
   const marker = e.target.closest('.diff-marker');
 
   if (marker) {
@@ -1336,6 +1340,8 @@ function buildReplaceOperation(targetModel, targetStart, targetEnd, sourceText) 
   };
 }
 
+let isMerging = false;
+
 function mergeCurrentDiff(direction) {
   const changes = getChanges();
   if (!changes.length) return;
@@ -1349,15 +1355,21 @@ function mergeCurrentDiff(direction) {
     origEmpty: preMergeMeta.origIsEmpty
   };
 
-  if (direction === 'L2R') {
-    const srcText = getLinesBlock(originalModel, c.originalStartLineNumber, c.originalEndLineNumber);
-    const op = buildReplaceOperation(modifiedModel, c.modifiedStartLineNumber, c.modifiedEndLineNumber, srcText);
-    modifiedEditor.executeEdits('merge-l2r', [op]);
-  } else {
-    const srcText = getLinesBlock(modifiedModel, c.modifiedStartLineNumber, c.modifiedEndLineNumber);
-    const op = buildReplaceOperation(originalModel, c.originalStartLineNumber, c.originalEndLineNumber, srcText);
-    originalEditor.executeEdits('merge-r2l', [op]);
+  isMerging = true;
+  try {
+    if (direction === 'L2R') {
+      const srcText = getLinesBlock(originalModel, c.originalStartLineNumber, c.originalEndLineNumber);
+      const op = buildReplaceOperation(modifiedModel, c.modifiedStartLineNumber, c.modifiedEndLineNumber, srcText);
+      modifiedEditor.executeEdits('merge-l2r', [op]);
+    } else {
+      const srcText = getLinesBlock(modifiedModel, c.modifiedStartLineNumber, c.modifiedEndLineNumber);
+      const op = buildReplaceOperation(originalModel, c.originalStartLineNumber, c.originalEndLineNumber, srcText);
+      originalEditor.executeEdits('merge-r2l', [op]);
+    }
+  } finally {
+    isMerging = false;
   }
+
   history.commit('merge', anchor);
 }
 
@@ -1411,7 +1423,7 @@ function lockScrollUntilConverged(origAnchor, modAnchor, maxMs = 200) {
 // Swap Left & Right Panels
 const swapBtn = document.getElementById('swapBtn');
 if (swapBtn) {
-  swapBtn.addEventListener('click', (e) => {
+  swapBtn.addEventListener('click', e => {
     e.preventDefault();
     const leftText = originalModel.getValue();
     const rightText = modifiedModel.getValue();
@@ -1484,7 +1496,7 @@ if (wordWrapBtn) {
   document.documentElement.classList.toggle('unwrapped', !isWordWrap);
   wordWrapBtn.setAttribute('aria-pressed', String(isWordWrap));
 
-  wordWrapBtn.addEventListener('click', (e) => {
+  wordWrapBtn.addEventListener('click', e => {
     e.preventDefault();
 
     const preOrig = probeCenterAnchor(originalEditor);
@@ -1505,7 +1517,7 @@ if (wordWrapBtn) {
 // Undo & Redo (#undo, #redo)
 const undoBtn = document.getElementById('undo');
 if (undoBtn) {
-  undoBtn.addEventListener('click', (e) => {
+  undoBtn.addEventListener('click', e => {
     e.preventDefault();
     history.undo();
   });
@@ -1513,15 +1525,15 @@ if (undoBtn) {
 
 const redoBtn = document.getElementById('redo');
 if (redoBtn) {
-  redoBtn.addEventListener('click', (e) => {
+  redoBtn.addEventListener('click', e => {
     e.preventDefault();
     history.redo();
   });
 }
 
 // Copy Buttons (.copyBtn with data-side="a" or "b")
-document.querySelectorAll('.copyBtn').forEach((btn) => {
-  btn.addEventListener('click', async (e) => {
+document.querySelectorAll('.copyBtn').forEach(btn => {
+  btn.addEventListener('click', async e => {
     e.preventDefault();
     const side = btn.dataset.side;
     const text = side === 'a' ? originalModel.getValue() : modifiedModel.getValue();
@@ -1541,7 +1553,7 @@ document.querySelectorAll('.copyBtn').forEach((btn) => {
 // Clear All (#clearAll)
 const clearAllBtn = document.getElementById('clearAll');
 if (clearAllBtn) {
-  clearAllBtn.addEventListener('click', (e) => {
+  clearAllBtn.addEventListener('click', e => {
     e.preventDefault();
     if (!confirm('Clear both editors and wipe undo/redo history?')) return;
 
@@ -1569,7 +1581,7 @@ if (clearAllBtn) {
     history.index = 0;
     history.isRestoring = false;
 
-    document.querySelectorAll('.url-input').forEach((inp) => {
+    document.querySelectorAll('.url-input').forEach(inp => {
       inp.value = '';
       delete inp.dataset.handleId;
     });
@@ -1586,7 +1598,7 @@ if (clearAllBtn) {
 }
 
 if (langSelect) {
-  langSelect.addEventListener('change', (e) => setBothLanguages(e.target.value));
+  langSelect.addEventListener('change', e => setBothLanguages(e.target.value));
 }
 
 const URL_HISTORY_KEY = 'recent-urls';
@@ -1649,7 +1661,7 @@ async function clearAllFileHandles() {
 function getRecentEntries() {
   try {
     const raw = JSON.parse(localStorage.getItem(URL_HISTORY_KEY)) || [];
-    return raw.map((item) => {
+    return raw.map(item => {
       if (typeof item === 'string') {
         const isFile = item.startsWith('file://');
         const cleanName = isFile ? decodeURIComponent(item.split('/').pop().split('#')[0]) : item;
@@ -1672,19 +1684,19 @@ function getRecentEntries() {
 
 function saveRecentEntry(entry) {
   const all = getRecentEntries();
-  const existing = all.find((item) => item.id === entry.id);
+  const existing = all.find(item => item.id === entry.id);
   const merged = {
     ...existing,
     ...entry,
     customLabel: entry.customLabel !== undefined ? entry.customLabel : existing?.customLabel || '',
     dirIndex: entry.dirIndex !== undefined ? entry.dirIndex : existing?.dirIndex || 1
   };
-  const entries = all.filter((item) => item.id !== merged.id);
+  const entries = all.filter(item => item.id !== merged.id);
   entries.unshift(merged);
   if (entries.length > 100) {
     const evicted = entries.slice(100);
     entries.length = 100;
-    evicted.forEach((old) => {
+    evicted.forEach(old => {
       if (old.type === 'file') deleteFileHandle(old.id).catch(() => {});
     });
   }
@@ -1693,14 +1705,14 @@ function saveRecentEntry(entry) {
 
 function updateEntryCustomLabel(id, newLabel) {
   const entries = getRecentEntries();
-  const target = entries.find((item) => item.id === id);
+  const target = entries.find(item => item.id === id);
   if (!target) return;
   target.customLabel = newLabel.trim();
   localStorage.setItem(URL_HISTORY_KEY, JSON.stringify(entries));
 }
 
 async function deleteRecentEntry(id) {
-  const entries = getRecentEntries().filter((item) => item.id !== id);
+  const entries = getRecentEntries().filter(item => item.id !== id);
   localStorage.setItem(URL_HISTORY_KEY, JSON.stringify(entries));
   await deleteFileHandle(id).catch(() => {});
 }
@@ -1713,7 +1725,7 @@ async function clearAllRecentHistory() {
 }
 
 async function resolveFileEntryMeta(newHandle) {
-  const fileEntries = getRecentEntries().filter((e) => e.type === 'file');
+  const fileEntries = getRecentEntries().filter(e => e.type === 'file');
   for (const entry of fileEntries) {
     try {
       const existingHandle = await getFileHandle(entry.id);
@@ -1722,8 +1734,8 @@ async function resolveFileEntryMeta(newHandle) {
       }
     } catch {}
   }
-  const sameNameEntries = fileEntries.filter((e) => e.name === newHandle.name);
-  const usedIndices = new Set(sameNameEntries.map((e) => e.dirIndex || 1));
+  const sameNameEntries = fileEntries.filter(e => e.name === newHandle.name);
+  const usedIndices = new Set(sameNameEntries.map(e => e.dirIndex || 1));
   let nextDirIndex = 1;
   while (usedIndices.has(nextDirIndex)) nextDirIndex++;
   return {
@@ -1827,8 +1839,8 @@ function recordSideSource(side, id) {
   if (!idA || !idB || idA === idB) return;
 
   const entries = getRecentEntries();
-  const entryA = entries.find((e) => e.id === idA);
-  const entryB = entries.find((e) => e.id === idB);
+  const entryA = entries.find(e => e.id === idA);
+  const entryB = entries.find(e => e.id === idB);
   if (!entryA || !entryB) return;
 
   entryA.pairedId = idB;
@@ -2051,7 +2063,7 @@ async function saveLocalSide(side) {
   await writable.close();
 
   const updatedFile = await handle.getFile();
-  const existingEntry = getRecentEntries().find((e) => e.id === handleId);
+  const existingEntry = getRecentEntries().find(e => e.id === handleId);
   if (existingEntry) {
     saveRecentEntry({
       ...existingEntry,
@@ -2063,7 +2075,7 @@ async function saveLocalSide(side) {
   resetSaveBaseline(side, content);
 }
 
-document.querySelectorAll('.url-fetch-group').forEach((group) => {
+document.querySelectorAll('.url-fetch-group').forEach(group => {
   const side = group.dataset.side;
   const getTargetModel = () => (side === 'a' ? originalModel : modifiedModel);
   const input = group.querySelector('.url-input');
@@ -2080,7 +2092,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
   saveBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.75 1h10.586c.464 0 .909.184 1.237.513l.914.914c.329.328.513.773.513 1.237v10.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25V2.75C1 1.784 1.784 1 2.75 1ZM2.5 2.75v11.5c0 .138.112.25.25.25H4v-4.25C4 9.56 4.56 9 5.25 9h5.5c.69 0 1.25.56 1.25 1.25v4.25h1.25a.25.25 0 0 0 .25-.25V3.664a.25.25 0 0 0-.073-.177l-.914-.914a.25.25 0 0 0-.177-.073H11v3.25c0 .69-.56 1.25-1.25 1.25h-3.5C5.56 7 5 6.44 5 5.75V2.5H2.75a.25.25 0 0 0-.25.25Zm4 0v3h3v-3h-3Zm-1 7.75v4h5v-4h-5Z"/></svg>';
   clearBtn.parentNode.insertBefore(saveBtn, clearBtn);
 
-  saveBtn.addEventListener('click', async (e) => {
+  saveBtn.addEventListener('click', async e => {
     e.preventDefault();
     e.stopPropagation();
     saveBtn.disabled = true;
@@ -2111,7 +2123,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
         const lookupId = handleId || url;
         const handle = await getFileHandle(lookupId);
         if (!handle) throw new Error('Local file handle not found. Please re-open it using the folder button.');
-        const existingEntry = getRecentEntries().find((e) => e.id === lookupId);
+        const existingEntry = getRecentEntries().find(e => e.id === lookupId);
         await loadLocalHandle(handle, { id: lookupId, dirIndex: existingEntry?.dirIndex || 1, customLabel: existingEntry?.customLabel || '' }, getTargetModel(), input);
       } catch (err) {
         alert(`Failed to load file: ${err.message}`);
@@ -2174,7 +2186,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
       return;
     }
 
-    entries.forEach((entry) => {
+    entries.forEach(entry => {
       const item = document.createElement('div');
       item.className = 'url-recent-item';
       const labelSpan = document.createElement('span');
@@ -2208,7 +2220,7 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
       const actions = document.createElement('div');
       actions.className = 'url-recent-actions';
 
-      const pairedEntry = entry.pairedId ? entries.find((item) => item.id === entry.pairedId) : null;
+      const pairedEntry = entry.pairedId ? entries.find(item => item.id === entry.pairedId) : null;
       if (pairedEntry) {
         const pairBtn = document.createElement('button');
         pairBtn.type = 'button';
@@ -2217,9 +2229,9 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
         const pairName = pairedEntry.type === 'file' ? pairedEntry.name : pairedEntry.url;
         pairBtn.title = `Open pair in both editors (with ${pairName})`;
 
-        pairBtn.addEventListener('click', (e) => {
+        pairBtn.addEventListener('click', e => {
           e.stopPropagation();
-          document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+          document.querySelectorAll('.url-recent-dropdown').forEach(d => d.classList.add('hidden'));
 
           // Put clicked entry into the current side's input, and its partner into the opposite side
           const otherSide = side === 'a' ? 'b' : 'a';
@@ -2245,13 +2257,13 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
         actions.appendChild(pairBtn);
       }
       const editBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-edit-btn', textContent: '✎', title: 'Edit label' });
-      editBtn.addEventListener('click', (e) => {
+      editBtn.addEventListener('click', e => {
         e.stopPropagation();
         const next = prompt(`Custom label for "${entry.name || entry.url}" (leave blank to clear):`, entry.customLabel || '');
         if (next !== null) { updateEntryCustomLabel(entry.id, next); renderRecentDropdown(); }
       });
       const delBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-delete-btn', textContent: '✕', title: 'Remove' });
-      delBtn.addEventListener('click', async (e) => { e.stopPropagation(); await deleteRecentEntry(entry.id); renderRecentDropdown(); });
+      delBtn.addEventListener('click', async e => { e.stopPropagation(); await deleteRecentEntry(entry.id); renderRecentDropdown(); });
       actions.append(editBtn, delBtn);
       item.append(labelSpan, actions);
       listContainer.appendChild(item);
@@ -2260,11 +2272,11 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
     const footer = document.createElement('div');
     footer.className = 'url-recent-footer';
     const clearAllBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'url-recent-clear-all-btn', textContent: 'Clear History' });
-    clearAllBtn.addEventListener('click', async (e) => {
+    clearAllBtn.addEventListener('click', async e => {
       e.stopPropagation();
       if (confirm('Clear all recent URLs and local file history?')) {
         await clearAllRecentHistory();
-        document.querySelectorAll('.url-input').forEach((inp) => delete inp.dataset.handleId);
+        document.querySelectorAll('.url-input').forEach(inp => delete inp.dataset.handleId);
         ACTIVE_GIT_META.a = null;
         ACTIVE_GIT_META.b = null;
         ACTIVE_ENTRY_IDS.a = null;
@@ -2278,15 +2290,33 @@ document.querySelectorAll('.url-fetch-group').forEach((group) => {
     dropdown.append(listContainer, footer);
   }
 
-  loadBtn.addEventListener('click', () => fetchUrl());
-  input.addEventListener('input', () => { delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; ACTIVE_ENTRY_IDS[side] = null; resetSaveBaseline(side, null); });
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); dropdown.classList.add('hidden'); fetchUrl(); } });
-  clearBtn.addEventListener('click', () => { input.value = ''; delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; ACTIVE_ENTRY_IDS[side] = null; resetSaveBaseline(side, null); input.focus(); });
+  loadBtn.addEventListener('click', () => {
+    const hasValidValue = URL.canParse(input.value);
+    if (!hasValidValue) {
+      input.value = '';
+      document.activeElement?.blur();
+      return;
+    }
+    fetchUrl();
+  });
 
-  recentBtn.addEventListener('click', (e) => {
+  input.addEventListener('input', () => { delete input.dataset.handleId; ACTIVE_GIT_META[side] = null; ACTIVE_ENTRY_IDS[side] = null; resetSaveBaseline(side, null); });
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); dropdown.classList.add('hidden'); fetchUrl(); } });
+
+  clearBtn.addEventListener('click', () => {
+    const hadValidValue = URL.canParse(input.value);
+    input.value = '';
+    delete input.dataset.handleId;
+    ACTIVE_GIT_META[side] = null;
+    ACTIVE_ENTRY_IDS[side] = null;
+    resetSaveBaseline(side, null);
+    hadValidValue ? input.focus() : document.activeElement?.blur();
+  });
+
+  recentBtn.addEventListener('click', e => {
     e.stopPropagation();
     const opening = dropdown.classList.contains('hidden');
-    document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+    document.querySelectorAll('.url-recent-dropdown').forEach(d => d.classList.add('hidden'));
     if (opening) { renderRecentDropdown(); dropdown.classList.remove('hidden'); }
   });
 });
@@ -2314,8 +2344,8 @@ function dismissPopups(e = null) {
   if (menuOpen && (!target || !target.closest('#dropdown'))) {
     menuOpen.classList.remove('menu-open');
     setTimeout(() => {
-      menuOpen.querySelectorAll('.theme-submenu-list').forEach((el) => el.classList.add('hidden'));
-      menuOpen.querySelectorAll('.theme-submenu-toggle').forEach((el) => el.setAttribute('aria-expanded', 'false'));
+      menuOpen.querySelectorAll('.theme-submenu-list').forEach(el => el.classList.add('hidden'));
+      menuOpen.querySelectorAll('.theme-submenu-toggle').forEach(el => el.setAttribute('aria-expanded', 'false'));
     }, 200);
   }
 
@@ -2323,11 +2353,11 @@ function dismissPopups(e = null) {
     document.querySelector('.url-recent-dropdown:not(.hidden)') &&
     (!target || !target.closest('.url-recent-dropdown, .url-recent-btn'))
   ) {
-    document.querySelectorAll('.url-recent-dropdown').forEach((d) => d.classList.add('hidden'));
+    document.querySelectorAll('.url-recent-dropdown').forEach(d => d.classList.add('hidden'));
   }
 
   // Note: For <dialog.showModal()>, clicking the ::backdrop sets target === dialog itself
-  document.querySelectorAll('dialog.git-dialog[open]').forEach((dialog) => {
+  document.querySelectorAll('dialog.git-dialog[open]').forEach(dialog => {
     let shouldClose = !target;
     if (target && target === dialog && typeof e.clientX === 'number') {
       const rect = dialog.getBoundingClientRect();
@@ -2351,13 +2381,13 @@ function dismissPopups(e = null) {
   }
 }
 
-document.addEventListener('pointerdown', (e) => dismissPopups(e), true);
+document.addEventListener('pointerdown', e => dismissPopups(e), true);
 
 // Prevent bare gutter clicks from focusing modifiedEditor & jumping cursor to EOF
-['pointerdown', 'mousedown', 'mouseup', 'click'].forEach((evtName) => {
+['pointerdown', 'mousedown', 'mouseup', 'click'].forEach(evtName => {
   window.addEventListener(
     evtName,
-    (e) => {
+    e => {
       const inGutter = e.target.closest?.('.gutter.monaco-editor');
       if (!inGutter) return;
       if (e.target.closest('.chunk-bar')) return;
@@ -2379,14 +2409,14 @@ document.addEventListener('pointerdown', (e) => dismissPopups(e), true);
   );
 });
 
-document.querySelectorAll('.file-open-btn').forEach((btn) => {
+document.querySelectorAll('.file-open-btn').forEach(btn => {
   const side = btn.dataset.side;
 
   btn.addEventListener('click', async () => {
     try {
       const handles = await window.showOpenFilePicker({ multiple: true });
       if (!handles || !handles.length) return;
-      const entries = handles.slice(0, 2).map((handle) => ({ handle }));
+      const entries = handles.slice(0, 2).map(handle => ({ handle }));
       await loadDroppedOrPickedEntries(entries, side);
     } catch (err) {
       if (err.name !== 'AbortError') alert(`Failed to open file: ${err.message}`);
@@ -2403,11 +2433,11 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
   if (!domNode) return;
 
   let dragDepth = 0;
-  const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  const hasFiles = e => Array.from(e.dataTransfer?.types || []).includes('Files');
 
   domNode.addEventListener(
     'dragenter',
-    (e) => {
+    e => {
       if (!hasFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -2419,7 +2449,7 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
 
   domNode.addEventListener(
     'dragover',
-    (e) => {
+    e => {
       if (!hasFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -2430,7 +2460,7 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
 
   domNode.addEventListener(
     'dragleave',
-    (e) => {
+    e => {
       if (!hasFiles(e)) return;
       e.stopPropagation();
       dragDepth = Math.max(0, dragDepth - 1);
@@ -2443,7 +2473,7 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
 
   domNode.addEventListener(
     'drop',
-    async (e) => {
+    async e => {
       if (!hasFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -2451,7 +2481,7 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
       domNode.classList.remove('file-drop-active');
 
       const items = Array.from(e.dataTransfer?.items || [])
-        .filter((item) => item.kind === 'file')
+        .filter(item => item.kind === 'file')
         .slice(0, 2);
       const fallbackFiles = Array.from(e.dataTransfer?.files || []).slice(0, 2);
       if (!items.length && !fallbackFiles.length) return;
@@ -2459,7 +2489,7 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
       try {
         // Call getAsFileSystemHandle() synchronously on ALL items BEFORE any await
         // (Chromium clears DataTransferItemList immediately after the first microtask yield)
-        const handlePromises = items.map((item) =>
+        const handlePromises = items.map(item =>
           (typeof item.getAsFileSystemHandle === 'function'
             ? item.getAsFileSystemHandle().catch(() => null)
             : Promise.resolve(null))
@@ -2489,8 +2519,8 @@ document.querySelectorAll('.file-open-btn').forEach((btn) => {
 });
 
 // Prevent browser from navigating away if a file is dropped on the toolbar or gutter
-['dragover', 'drop'].forEach((evtName) => {
-  window.addEventListener(evtName, (e) => {
+['dragover', 'drop'].forEach(evtName => {
+  window.addEventListener(evtName, e => {
     if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
       e.preventDefault();
     }
@@ -2623,7 +2653,7 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
   }
 
   // Click on label opens the native color palette directly
-  item.addEventListener('click', (e) => {
+  item.addEventListener('click', e => {
     if (e.target === resetBtn) return;
     if (e.target !== colorInput) {
       e.preventDefault();
@@ -2635,7 +2665,7 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
     syncStorage('custom', colorInput.value);
   });
 
-  resetBtn.addEventListener('click', (e) => {
+  resetBtn.addEventListener('click', e => {
     e.preventDefault();
     e.stopPropagation();
     const sysDefault = getSystemDefaultColor();
@@ -2744,12 +2774,12 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
   submenuList.className = 'theme-submenu-list hidden';
 
   let activeThemeId = localStorage.getItem(STORAGE_KEY) || 'vs-dark';
-  if (!allThemes.some((t) => t.id === activeThemeId)) activeThemeId = 'vs-dark';
+  if (!allThemes.some(t => t.id === activeThemeId)) activeThemeId = 'vs-dark';
 
   function isBgTinted(hex) {
     let clean = (hex || '').replace('#', '').trim();
     if (clean.length === 3) {
-      clean = clean.split('').map((c) => c + c).join('');
+      clean = clean.split('').map(c => c + c).join('');
     }
     if (clean.length < 6) return false;
     const r = parseInt(clean.slice(0, 2), 16);
@@ -2759,7 +2789,7 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
   }
 
   async function applyEditorTheme(themeId) {
-    const themeObj = allThemes.find((t) => t.id === themeId);
+    const themeObj = allThemes.find(t => t.id === themeId);
     if (!themeObj) return;
 
     if (!loadedThemes.has(themeId)) {
@@ -2795,14 +2825,14 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
     document.documentElement.dataset.themeTinted = tinted ? 'true' : 'false';
     document.documentElement.style.setProperty('--vscode-editor-background', info.bg);
 
-    submenuList.querySelectorAll('.theme-submenu-option').forEach((opt) => {
+    submenuList.querySelectorAll('.theme-submenu-option').forEach(opt => {
       const isSelected = opt.dataset.themeId === themeId;
       opt.classList.toggle('active', isSelected);
       opt.querySelector('.theme-check').textContent = isSelected ? '✓' : '';
     });
   }
 
-  allThemes.forEach((t) => {
+  allThemes.forEach(t => {
     const opt = document.createElement('div');
     opt.className = `theme-submenu-option ${t.id === activeThemeId ? 'active' : ''}`;
     opt.dataset.themeId = t.id;
@@ -2812,22 +2842,22 @@ async function loadDroppedOrPickedEntries(entries, primarySide) {
     checkSpan.className = 'theme-check';
     checkSpan.textContent = t.id === activeThemeId ? '✓' : '';
     opt.append(nameSpan, checkSpan);
-    opt.addEventListener('click', (e) => {
+    opt.addEventListener('click', e => {
       e.stopPropagation();
       applyEditorTheme(t.id);
     });
     submenuList.appendChild(opt);
   });
 
-  toggleBtn.addEventListener('click', (e) => {
+  toggleBtn.addEventListener('click', e => {
     e.stopPropagation();
     const isOpening = submenuList.classList.contains('hidden');
 
     if (isOpening) {
-      dropdownMenu.querySelectorAll('.theme-submenu-list').forEach((list) => {
+      dropdownMenu.querySelectorAll('.theme-submenu-list').forEach(list => {
         if (list !== submenuList) list.classList.add('hidden');
       });
-      dropdownMenu.querySelectorAll('.theme-submenu-toggle[aria-expanded="true"]').forEach((btn) => {
+      dropdownMenu.querySelectorAll('.theme-submenu-toggle[aria-expanded="true"]').forEach(btn => {
         if (btn !== toggleBtn) btn.setAttribute('aria-expanded', 'false');
       });
     }
@@ -2925,8 +2955,8 @@ const TEXTURE_PRESETS = [
 ];
 
 const TEXTURE_CLASS_IDS = TEXTURE_PRESETS
-  .map((t) => t.id)
-  .filter((id) => id !== 'none');
+  .map(t => t.id)
+  .filter(id => id !== 'none');
 
 function applyTexturePreset(presetId) {
   let normalized = presetId;
@@ -2968,14 +2998,14 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
 
   function selectTexture(presetId) {
     activeTextureId = applyTexturePreset(presetId);
-    textureSubmenuList.querySelectorAll('.theme-submenu-option').forEach((opt) => {
+    textureSubmenuList.querySelectorAll('.theme-submenu-option').forEach(opt => {
       const isSelected = opt.dataset.textureId === activeTextureId;
       opt.classList.toggle('active', isSelected);
       opt.querySelector('.theme-check').textContent = isSelected ? '✓' : '';
     });
   }
 
-  TEXTURE_PRESETS.forEach((preset) => {
+  TEXTURE_PRESETS.forEach(preset => {
     const opt = document.createElement('div');
     opt.className = `theme-submenu-option ${preset.id === activeTextureId ? 'active' : ''}`;
     opt.dataset.textureId = preset.id;
@@ -2988,22 +3018,22 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
     checkSpan.textContent = preset.id === activeTextureId ? '✓' : '';
 
     opt.append(nameSpan, checkSpan);
-    opt.addEventListener('click', (e) => {
+    opt.addEventListener('click', e => {
       e.stopPropagation();
       selectTexture(preset.id);
     });
     textureSubmenuList.appendChild(opt);
   });
 
-  textureToggleBtn.addEventListener('click', (e) => {
+  textureToggleBtn.addEventListener('click', e => {
     e.stopPropagation();
     const isOpening = textureSubmenuList.classList.contains('hidden');
 
     if (isOpening) {
-      dropdownMenu.querySelectorAll('.theme-submenu-list').forEach((list) => {
+      dropdownMenu.querySelectorAll('.theme-submenu-list').forEach(list => {
         if (list !== textureSubmenuList) list.classList.add('hidden');
       });
-      dropdownMenu.querySelectorAll('.theme-submenu-toggle[aria-expanded="true"]').forEach((btn) => {
+      dropdownMenu.querySelectorAll('.theme-submenu-toggle[aria-expanded="true"]').forEach(btn => {
         if (btn !== textureToggleBtn) btn.setAttribute('aria-expanded', 'false');
       });
     }
@@ -3032,7 +3062,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
   // Allow native browser context menu (for DevTools "Inspect") inside editors while Custom CSS panel is open
   window.addEventListener(
     'contextmenu',
-    (e) => {
+    e => {
       if (!document.querySelector('.custom-css-panel')) return;
       if (e.target.closest?.('#diff-container')) {
         e.stopPropagation();
@@ -3042,7 +3072,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
     true
   );
 
-  cssBtn.addEventListener('click', (e) => {
+  cssBtn.addEventListener('click', e => {
     e.stopPropagation();
     document.querySelector('#dropdown')?.classList.remove('menu-open');
 
@@ -3096,7 +3126,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
     let dragOffsetY = 0;
     let isDragging = false;
 
-    header.addEventListener('pointerdown', (ev) => {
+    header.addEventListener('pointerdown', ev => {
       if (ev.button !== 0) return;
       isDragging = true;
       const rect = panel.getBoundingClientRect();
@@ -3109,7 +3139,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
       header.setPointerCapture(ev.pointerId);
     });
 
-    header.addEventListener('pointermove', (ev) => {
+    header.addEventListener('pointermove', ev => {
       if (!isDragging) return;
       const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
       const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
@@ -3117,7 +3147,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
       panel.style.top = `${Math.min(maxTop, Math.max(0, ev.clientY - dragOffsetY))}px`;
     });
 
-    const endDrag = (ev) => {
+    const endDrag = ev => {
       if (!isDragging) return;
       isDragging = false;
       if (header.hasPointerCapture(ev.pointerId)) {
@@ -3137,7 +3167,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
     });
 
     // Support Tab indentation
-    textarea.addEventListener('keydown', (ev) => {
+    textarea.addEventListener('keydown', ev => {
       if (ev.key === 'Tab') {
         ev.preventDefault();
         const start = textarea.selectionStart;
@@ -3193,7 +3223,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
     <span>Git tokens &amp; rules</span>
   `;
 
-  menuBtn.addEventListener('click', (e) => {
+  menuBtn.addEventListener('click', e => {
     e.stopPropagation();
     document.querySelector('#dropdown')?.classList.remove('menu-open');
 
@@ -3202,7 +3232,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
 
     const render = () => {
       const tokenKeys = Object.keys(gitSettings.tokens);
-      const formatTokenLabel = (key) => {
+      const formatTokenLabel = key => {
         const owner = gitSettings.tokenOwners[key];
         if (!key.includes('/') && owner) return `${key}/${owner}`;
         return key;
@@ -3226,7 +3256,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
         </div>
       `;
 
-      const fillChips = (selector, items, type, labelFn = (v) => v) => {
+      const fillChips = (selector, items, type, labelFn = v => v) => {
         const container = dialog.querySelector(selector);
         if (!items.length) {
           const empty = document.createElement('span');
@@ -3235,7 +3265,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
           container.appendChild(empty);
           return;
         }
-        items.forEach((v) => {
+        items.forEach(v => {
           const chip = document.createElement('span');
           chip.className = 'git-rule-chip';
           chip.append(document.createTextNode(`${labelFn(v)} `));
@@ -3253,7 +3283,7 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
       fillChips('#git-chips-hosts', gitSettings.ignoredHosts, 'host');
       fillChips('#git-chips-repos', gitSettings.ignoredRepos, 'repo');
 
-      dialog.querySelectorAll('.git-rule-chip button').forEach((btn) => {
+      dialog.querySelectorAll('.git-rule-chip button').forEach(btn => {
         btn.addEventListener('click', async () => {
           const { type, val } = btn.dataset;
           if (type === 'token') {
@@ -3261,9 +3291,9 @@ let activeTextureId = applyTexturePreset(localStorage.getItem(TEXTURE_STORAGE_KE
             delete gitSettings.tokenOwners[val];
             delete gitSettings.onlyOwnRepos[val];
           } else if (type === 'host') {
-            gitSettings.ignoredHosts = gitSettings.ignoredHosts.filter((h) => h !== val);
+            gitSettings.ignoredHosts = gitSettings.ignoredHosts.filter(h => h !== val);
           } else if (type === 'repo') {
-            gitSettings.ignoredRepos = gitSettings.ignoredRepos.filter((r) => r !== val);
+            gitSettings.ignoredRepos = gitSettings.ignoredRepos.filter(r => r !== val);
           }
           await persistGitSettings();
           render();
